@@ -634,6 +634,10 @@ pub(super) fn set_mouse_capture(enabled: bool, sgr_pixels: bool) -> io::Result<(
     });
     #[cfg(not(windows))]
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    // fork: Ghostty reserves Shift+click for selection unless the client
+    // requests XTSHIFTESCAPE while capturing the mouse for Finder reveals.
+    #[cfg(target_os = "macos")]
+    io::stdout().write_all(if enabled { b"\x1b[>1s" } else { b"\x1b[>0s" })?;
     #[cfg(not(windows))]
     if enabled {
         execute!(io::stdout(), EnableMouseCapture)?;
