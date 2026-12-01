@@ -691,13 +691,22 @@ pub fn clipboard_text_matches(_bytes: &[u8]) -> Option<bool> {
 }
 
 pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
+    open_target(url, &[]).map(Some)
+}
+
+// fork: macOS open accepts a percent-encoded file URL and -R selects it in Finder.
+pub fn reveal_file_in_finder(url: &str) -> std::io::Result<std::process::Child> {
+    open_target(url, &["-R"])
+}
+
+fn open_target(url: &str, options: &[&str]) -> std::io::Result<std::process::Child> {
     Command::new("open")
+        .args(options)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(Some)
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {

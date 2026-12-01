@@ -59,6 +59,13 @@ pub(super) fn dispatch_client_shell_actions(
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            shell::ClientShellAction::RevealFileInFinder(url) => {
+                match crate::platform::reveal_file_in_finder(&url) {
+                    Ok(child) => detached_process_children.push(child),
+                    Err(err) => warn!(%err, "failed to reveal pane file in Finder"),
+                }
+            }
             shell::ClientShellAction::ReplayMouse(events) => replay_mouse.extend(events),
             shell::ClientShellAction::Keybind(action) => {
                 debug!(

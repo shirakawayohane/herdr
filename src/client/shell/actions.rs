@@ -665,6 +665,12 @@ impl ClientShellState {
                 inner_rect,
                 fallback_events,
             } => {
+                // fork: capture modifiers from the press, independently of the release.
+                #[cfg(target_os = "macos")]
+                let reveal_in_finder = fallback_events.first().is_some_and(|press| {
+                    use crossterm::event::KeyModifiers;
+                    press.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                });
                 let completed_before_release = !fallback_events.iter().any(|event| {
                     event.kind
                         == crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left)
@@ -700,6 +706,14 @@ impl ClientShellState {
                         handled: false,
                     }) if crate::app::actions::safe_web_url(&url).is_some() && replay.is_some() => {
                         self.url_click_consumes_until_up = completed_before_release;
+                        #[cfg(target_os = "macos")]
+                        if reveal_in_finder
+                            && url
+                                .get(..7)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+                        {
+                            return (false, vec![ClientShellAction::RevealFileInFinder(url)]);
+                        }
                         (false, vec![ClientShellAction::OpenSafeWebUrl(url)])
                     }
                     Ok(crate::api::schema::ResponseResult::PaneLinkActivated { .. }) => {

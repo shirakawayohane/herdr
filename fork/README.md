@@ -6,6 +6,7 @@
 
 | 内容 | 場所 |
 | --- | --- |
+| macOS ではペイン内のファイルパスを Ctrl+Shift+クリックすると Finder でその項目が選択され、そのままドラッグして共有できる | `src/client/shell/actions.rs`、`src/platform/macos.rs` |
 | ctrl+click で文中の任意 `scheme://` リンク（`codex://` `file://` `vscode://` など）を開く。upstream は http/https だけ | `src/app/actions.rs`（`safe_web_url` / `url_prefix_len`） |
 | ctrl+click でファイルパス（`src/a.rs:12`、`~/x.md`、絶対パスなど）を既定のアプリで開く。相対パスはそのペインで動いているプロセスの作業フォルダ基準。実在するものだけが対象 | `src/app/actions.rs`（`existing_path_at_byte`）、`src/app/api/plugins/mod.rs` |
 | 更新は改造版の配布物からだけ受け取る（公式版で上書きされて改造が消えるのを防ぐ）。`custom` に push すると GitHub Actions が macOS・Linux 用の herdr と更新情報 `fork.json` をリリース `fork-<版>` として公開し、古いリリースは新しい10件を残して消す。herdr は動いている間30分ごとにそれを確認し、手元より新しい版があれば通知する。`herdr update` で入れ替わる。版名は `0.9.5-fork.<コミットのUTC日時>-<コミット先頭7桁>` で、手元で `fork/install.sh` したものも同じ名前になる。`HERDR_FORK_ALLOW_OFFICIAL_UPDATE=1` のときだけ公式版を見る | `src/update.rs`（`release_info_from_fork_manifest`）、`.github/workflows/fork-release.yml`、`fork/build-id.sh`、`fork/install.sh` |

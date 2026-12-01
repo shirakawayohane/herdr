@@ -252,6 +252,9 @@ pub(crate) enum ClientShellAction {
     },
     ClipboardWrite(Vec<u8>),
     OpenSafeWebUrl(String),
+    // fork: select the file in Finder so the user can drag it elsewhere.
+    #[cfg(target_os = "macos")]
+    RevealFileInFinder(String),
     ActivateEndpoint {
         endpoint_id: ClientEndpointId,
         target: Option<ClientEndpointFocusTarget>,

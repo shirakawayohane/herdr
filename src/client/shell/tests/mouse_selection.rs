@@ -113,7 +113,7 @@ fn ctrl_click_routes_link_activation_through_endpoint_then_client_host() {
     ));
     assert!(!state.url_click_consumes_until_up);
 
-    let activate = |state: &mut ClientShellState, url: &str, handled| {
+    let activate = |state: &mut ClientShellState, down: MouseEvent, url: &str, handled| {
         let click = state.handle_raw_events(vec![RawInputEvent::Mouse(down)]);
         let [ClientShellAction::Endpoint { request, .. }] = &click.actions[..] else {
             panic!("expected link activation request");
@@ -130,19 +130,33 @@ fn ctrl_click_routes_link_activation_through_endpoint_then_client_host() {
             )
             .1
     };
+    #[cfg(target_os = "macos")]
+    {
+        let shifted = MouseEvent {
+            modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ..down
+        };
+        let file = "file:///tmp/hello%20world.txt";
+        assert!(matches!(&activate(&mut state, shifted, file, false)[..],
+            [ClientShellAction::RevealFileInFinder(url)] if url == file));
+        assert!(matches!(
+            &activate(&mut state, shifted, "https://example.test", false)[..],
+            [ClientShellAction::OpenSafeWebUrl(_)]
+        ));
+    }
     for url in [
         "https://example.test",
         "file:///C:/Code/note.md",
         "obsidian://open?vault=meta",
     ] {
         assert!(
-            activate(&mut state, url, true).is_empty(),
+            activate(&mut state, down, url, true).is_empty(),
             "claimed links belong to plugins"
         );
         // fork: unclaimed links of any scheme open with the OS handler.
         assert!(
             matches!(
-                &activate(&mut state, url, false)[..],
+                &activate(&mut state, down, url, false)[..],
                 [ClientShellAction::OpenSafeWebUrl(opened)] if opened == url
             ),
             "unclaimed links open externally"
