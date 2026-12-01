@@ -596,15 +596,21 @@ enum PaneSource {
     /// The pane the agent was started in.
     Inherited(Option<String>),
     /// A Claude Code background session, shown wherever `claude attach <job>`
-    /// runs, if anywhere. Never the inherited pane, which belongs to whatever
+    /// runs or in a Claude pane viewing it via agent view (`claude agents` /
+    /// fleet), if anywhere. Never the inherited pane, which belongs to whatever
     /// started Claude's daemon. Remembers the last pane found.
-    ClaudeJob { job: String, last: Option<String> },
+    ClaudeJob {
+        job: String,
+        job_dir: std::path::PathBuf,
+        last: Option<String>,
+    },
 }
 
 impl PaneSource {
     fn from_env(pane_id: Option<String>, claude_job_dir: Option<String>) -> Self {
         let job = claude_job_dir.and_then(|dir| {
-            std::path::Path::new(dir.trim_end_matches('/'))
+            let trimmed = dir.trim_end_matches('/');
+            let job = std::path::Path::new(trimmed)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .filter(|name| {
@@ -613,10 +619,15 @@ impl PaneSource {
                             .chars()
                             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
                 })
-                .map(str::to_string)
+                .map(str::to_string)?;
+            Some((job, std::path::PathBuf::from(trimmed)))
         });
         match job {
-            Some(job) => Self::ClaudeJob { job, last: None },
+            Some((job, job_dir)) => Self::ClaudeJob {
+                job,
+                job_dir,
+                last: None,
+            },
             None => Self::Inherited(pane_id.filter(|id| !id.is_empty())),
         }
     }
@@ -624,12 +635,14 @@ impl PaneSource {
     fn pane_id(&mut self) -> Option<String> {
         match self {
             Self::Inherited(pane_id) => pane_id.clone(),
-            Self::ClaudeJob { job, last } => {
+            Self::ClaudeJob { job, job_dir, last } => {
+                let meta = read_claude_job_meta(job_dir);
+                let config_dir = claude_config_dir(job_dir);
                 let still_attached = last
                     .as_deref()
-                    .is_some_and(|pane_id| pane_attaches(pane_id, job));
+                    .is_some_and(|pane_id| pane_shows_job(pane_id, job, &meta, config_dir));
                 if !still_attached {
-                    *last = attaching_pane(job);
+                    *last = attaching_pane(job, &meta, config_dir);
                 }
                 last.clone()
             }
@@ -637,44 +650,229 @@ impl PaneSource {
     }
 }
 
-/// The pane running `claude attach <job>`. Only panes Herdr sees as Claude
-/// are checked, one process lookup each.
-fn attaching_pane(job: &str) -> Option<String> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ClaudeJobMeta {
+    name: Option<String>,
+    cwd: Option<String>,
+}
+
+fn claude_config_dir(job_dir: &std::path::Path) -> Option<&std::path::Path> {
+    job_dir.parent()?.parent()
+}
+
+fn read_claude_job_meta(job_dir: &std::path::Path) -> ClaudeJobMeta {
+    let Ok(raw) = std::fs::read_to_string(job_dir.join("state.json")) else {
+        return ClaudeJobMeta::default();
+    };
+    let Ok(state) = serde_json::from_str::<Value>(&raw) else {
+        return ClaudeJobMeta::default();
+    };
+    ClaudeJobMeta {
+        name: state
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        cwd: state
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string),
+    }
+}
+
+struct PaneCandidate<'a> {
+    pane_id: &'a str,
+    title: Option<&'a str>,
+    cwd: Option<&'a str>,
+    foreground_cwd: Option<&'a str>,
+    foreground_processes: Vec<Value>,
+}
+
+/// The pane showing the Claude background job, either via `claude attach <job>`
+/// or via Claude's agent view (`claude agents` / parked interactive session).
+/// Only panes Herdr sees as Claude are checked, one process lookup each.
+fn attaching_pane(
+    job: &str,
+    meta: &ClaudeJobMeta,
+    config_dir: Option<&std::path::Path>,
+) -> Option<String> {
     let response = super::send_request_unchecked(&Request {
         id: "mcp:pane_list".into(),
         method: Method::PaneList(Default::default()),
     })
     .ok()?;
-    response
-        .pointer("/result/panes")?
-        .as_array()?
-        .iter()
-        .filter(|pane| pane.get("agent").and_then(Value::as_str) == Some("claude"))
-        .filter_map(|pane| pane.get("pane_id").and_then(Value::as_str))
-        .find(|pane_id| pane_attaches(pane_id, job))
-        .map(str::to_string)
+    let panes = response.pointer("/result/panes")?.as_array()?;
+    let mut candidates = Vec::new();
+    for pane in panes {
+        if pane.get("agent").and_then(Value::as_str) != Some("claude") {
+            continue;
+        }
+        let Some(pane_id) = pane.get("pane_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let foreground_processes = pane_foreground_processes(pane_id);
+        if processes_attach_job(&foreground_processes, job) {
+            return Some(pane_id.to_string());
+        }
+        candidates.push(PaneCandidate {
+            pane_id,
+            title: pane
+                .get("terminal_title_stripped")
+                .and_then(Value::as_str)
+                .map(str::trim),
+            cwd: pane.get("cwd").and_then(Value::as_str),
+            foreground_cwd: pane.get("foreground_cwd").and_then(Value::as_str),
+            foreground_processes,
+        });
+    }
+    select_attaching_pane(&candidates, job, meta, config_dir)
 }
 
-fn pane_attaches(pane_id: &str, job: &str) -> bool {
+fn select_attaching_pane(
+    candidates: &[PaneCandidate<'_>],
+    job: &str,
+    meta: &ClaudeJobMeta,
+    config_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(pane) = candidates
+        .iter()
+        .find(|pane| processes_attach_job(&pane.foreground_processes, job))
+    {
+        return Some(pane.pane_id.to_string());
+    }
+    let name = meta.name.as_deref()?;
+    let mut matched = candidates.iter().filter(|pane| {
+        pane.title == Some(name)
+            && pane
+                .foreground_processes
+                .iter()
+                .any(|process| process_is_bg_client(process, config_dir))
+    });
+    let first = matched.next()?;
+    if let Some(job_cwd) = meta.cwd.as_deref() {
+        let cwd_matches = |pane: &PaneCandidate<'_>| {
+            pane.foreground_cwd == Some(job_cwd) || pane.cwd == Some(job_cwd)
+        };
+        if cwd_matches(first) {
+            return Some(first.pane_id.to_string());
+        }
+        if let Some(better) = matched.find(|pane| cwd_matches(pane)) {
+            return Some(better.pane_id.to_string());
+        }
+    }
+    Some(first.pane_id.to_string())
+}
+
+fn pane_shows_job(
+    pane_id: &str,
+    job: &str,
+    meta: &ClaudeJobMeta,
+    config_dir: Option<&std::path::Path>,
+) -> bool {
+    let processes = pane_foreground_processes(pane_id);
+    if processes_attach_job(&processes, job) {
+        return true;
+    }
+    let Some(name) = meta.name.as_deref() else {
+        return false;
+    };
+    if !processes
+        .iter()
+        .any(|process| process_is_bg_client(process, config_dir))
+    {
+        return false;
+    }
+    pane_terminal_title_stripped(pane_id).as_deref() == Some(name)
+}
+
+fn pane_foreground_processes(pane_id: &str) -> Vec<Value> {
     let Ok(response) = super::send_request_unchecked(&Request {
         id: "mcp:pane_process_info".into(),
         method: Method::PaneProcessInfo(crate::api::schema::PaneProcessInfoParams {
             pane_id: Some(pane_id.to_string()),
         }),
     }) else {
-        return false;
+        return Vec::new();
     };
     response
         .pointer("/result/process_info/foreground_processes")
         .and_then(Value::as_array)
-        .is_some_and(|processes| {
-            processes.iter().any(|process| {
-                process
-                    .get("argv")
-                    .and_then(Value::as_array)
-                    .is_some_and(|argv| attaches_job(argv, job))
-            })
-        })
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn pane_terminal_title_stripped(pane_id: &str) -> Option<String> {
+    let response = super::send_request_unchecked(&Request {
+        id: "mcp:pane_get".into(),
+        method: Method::PaneGet(PaneTarget {
+            pane_id: pane_id.to_string(),
+        }),
+    })
+    .ok()?;
+    response
+        .pointer("/result/pane/terminal_title_stripped")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+}
+
+fn processes_attach_job(processes: &[Value], job: &str) -> bool {
+    processes.iter().any(|process| {
+        process
+            .get("argv")
+            .and_then(Value::as_array)
+            .is_some_and(|argv| attaches_job(argv, job))
+    })
+}
+
+fn process_is_bg_client(process: &Value, config_dir: Option<&std::path::Path>) -> bool {
+    let Some(argv) = process.get("argv").and_then(Value::as_array) else {
+        return false;
+    };
+    if is_claude_subcommand(argv, "attach") || is_claude_subcommand(argv, "agents") {
+        return true;
+    }
+    if !is_claude_argv(argv) {
+        return false;
+    }
+    let Some(pid) = process.get("pid").and_then(Value::as_u64) else {
+        return false;
+    };
+    config_dir.is_some_and(|dir| session_has_parked_job(dir, pid))
+}
+
+fn session_has_parked_job(config_dir: &std::path::Path, pid: u64) -> bool {
+    let path = config_dir.join("sessions").join(format!("{pid}.json"));
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(session) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    session
+        .get("parkedJobId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn is_claude_argv(argv: &[Value]) -> bool {
+    argv.first()
+        .and_then(Value::as_str)
+        .map(|arg0| arg0.rsplit('/').next().unwrap_or(arg0))
+        == Some("claude")
+}
+
+fn is_claude_subcommand(argv: &[Value], subcommand: &str) -> bool {
+    is_claude_argv(argv)
+        && argv
+            .iter()
+            .skip(1)
+            .filter_map(Value::as_str)
+            .any(|arg| arg == subcommand)
 }
 
 /// True for `claude attach <job>` (with any options before the job id).
@@ -1155,9 +1353,121 @@ mod tests {
             ),
             PaneSource::ClaudeJob {
                 job: "eb9352dc".into(),
+                job_dir: std::path::PathBuf::from("/Users/me/.claude/jobs/eb9352dc"),
                 last: None
             }
         );
+    }
+
+    #[test]
+    fn fleet_attached_background_session_matches_parked_or_agents_pane_not_plain_claude() {
+        let dir = std::env::temp_dir().join(format!("herdr-mcp-bg-{}", std::process::id()));
+        let job_dir = dir.join("jobs/a1003fe5");
+        let sessions_dir = dir.join("sessions");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            job_dir.join("state.json"),
+            json!({
+                "name": "EVEM-2475 キャッシュ ⑂",
+                "cwd": "/repo/aies",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Plain interactive session (no parkedJobId) sharing the same title must not match.
+        std::fs::write(
+            sessions_dir.join("17150.json"),
+            json!({"pid": 17150, "name": "EVEM-2475 キャッシュ ⑂"}).to_string(),
+        )
+        .unwrap();
+        // Interactive session parked into agent view (fleet) showing the bg job.
+        std::fs::write(
+            sessions_dir.join("83760.json"),
+            json!({"pid": 83760, "parkedJobId": "97699a1f"}).to_string(),
+        )
+        .unwrap();
+
+        let meta = read_claude_job_meta(&job_dir);
+        let config_dir = claude_config_dir(&job_dir);
+        assert_eq!(
+            meta,
+            ClaudeJobMeta {
+                name: Some("EVEM-2475 キャッシュ ⑂".into()),
+                cwd: Some("/repo/aies".into()),
+            }
+        );
+
+        let candidates = vec![
+            PaneCandidate {
+                pane_id: "w1:pAR",
+                title: Some("EVEM-2475 キャッシュ ⑂"),
+                cwd: Some("/repo/aies"),
+                foreground_cwd: Some("/repo/aies"),
+                foreground_processes: vec![
+                    json!({"pid": 17150, "argv": ["/usr/local/bin/claude", "--dangerously-skip-permissions"]}),
+                ],
+            },
+            PaneCandidate {
+                pane_id: "w5:p12",
+                title: Some("EVEM-2475 キャッシュ ⑂"),
+                cwd: Some("/repo/aies"),
+                foreground_cwd: Some("/repo/aies"),
+                foreground_processes: vec![
+                    json!({"pid": 83760, "argv": ["/usr/local/bin/claude", "--dangerously-skip-permissions"]}),
+                ],
+            },
+        ];
+        assert_eq!(
+            select_attaching_pane(&candidates, "a1003fe5", &meta, config_dir).as_deref(),
+            Some("w5:p12")
+        );
+
+        // Direct `claude attach <job>` wins even if another pane shares the title.
+        let mut with_direct = candidates;
+        with_direct.push(PaneCandidate {
+            pane_id: "w1:pD4",
+            title: Some("other"),
+            cwd: Some("/other"),
+            foreground_cwd: Some("/other"),
+            foreground_processes: vec![
+                json!({"pid": 47542, "argv": ["claude", "attach", "a1003fe5"]}),
+            ],
+        });
+        assert_eq!(
+            select_attaching_pane(&with_direct, "a1003fe5", &meta, config_dir).as_deref(),
+            Some("w1:pD4")
+        );
+
+        // `claude agents` pane also matches by title.
+        let agents_only = vec![PaneCandidate {
+            pane_id: "w2:p1",
+            title: Some("EVEM-2475 キャッシュ ⑂"),
+            cwd: Some("/other"),
+            foreground_cwd: Some("/other"),
+            foreground_processes: vec![json!({"pid": 99999, "argv": ["claude", "agents"]})],
+        }];
+        assert_eq!(
+            select_attaching_pane(&agents_only, "a1003fe5", &meta, config_dir).as_deref(),
+            Some("w2:p1")
+        );
+
+        // Plain claude pane alone must not be mistaken for the background session.
+        let plain_only = vec![PaneCandidate {
+            pane_id: "w1:pAR",
+            title: Some("EVEM-2475 キャッシュ ⑂"),
+            cwd: Some("/repo/aies"),
+            foreground_cwd: Some("/repo/aies"),
+            foreground_processes: vec![
+                json!({"pid": 17150, "argv": ["claude", "--dangerously-skip-permissions"]}),
+            ],
+        }];
+        assert_eq!(
+            select_attaching_pane(&plain_only, "a1003fe5", &meta, config_dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
