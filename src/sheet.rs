@@ -9,6 +9,9 @@
 //! from local files (screenshots, mockups) are served too, but only the files
 //! that pane's asks name.
 //!
+//! A question can also be talked over before it is answered, in a copy of the
+//! pane's session that leaves the session itself untouched (`chat`).
+//!
 //! The page is served by the Herdr server but is only an API client: it reads
 //! the board with `pane.get` and delivers answers with `agent.prompt`.
 //!
@@ -32,6 +35,8 @@ use tracing::{debug, info, warn};
 
 use crate::api::client::ApiClient;
 use crate::api::schema::{AgentPromptParams, Method, PaneSendInputParams, PaneTarget, Request};
+
+mod chat;
 
 const PAGE: &str = include_str!("sheet/page.html");
 const STATE_FILE: &str = "sheet.json";
@@ -398,6 +403,7 @@ trait SheetApi {
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String>;
     /// Sends `text` to the pane's agent as its next prompt.
     fn deliver(&mut self, pane_id: &str, text: &str) -> Result<(), String>;
+    fn chats(&self) -> &chat::Chats;
 }
 
 fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -> HttpResponse {
@@ -423,23 +429,45 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
             body: PAGE.as_bytes().to_vec(),
         },
         ("GET", Some("data")) => match api.pane(pane_id) {
-            Ok(Some(pane)) => HttpResponse::json(200, &sheet_data(&pane)),
+            Ok(Some(pane)) => HttpResponse::json(200, &sheet_data(pane_id, &pane, api.chats())),
             Ok(None) => HttpResponse::error(404, "pane not found"),
             Err(err) => HttpResponse::error(503, &err),
         },
         ("GET", Some("file")) => image(request, pane_id, api),
         ("POST", Some("answer")) => answer(request, endpoint, pane_id, api),
-        (_, None | Some("data" | "answer" | "file")) => {
-            HttpResponse::error(405, "method not allowed")
+        ("POST", Some(action @ ("chat" | "chat-send" | "chat-stop" | "chat-close"))) => {
+            talk(request, endpoint, pane_id, action, api)
         }
+        (
+            _,
+            None
+            | Some("data" | "answer" | "file" | "chat" | "chat-send" | "chat-stop" | "chat-close"),
+        ) => HttpResponse::error(405, "method not allowed"),
         _ => HttpResponse::error(404, "not found"),
     }
 }
 
 /// The part of a pane the page shows.
-fn sheet_data(pane: &Value) -> Value {
+fn ask_texts(pane: &Value) -> Vec<&str> {
+    pane.pointer("/board/asks")
+        .and_then(Value::as_array)
+        .map(|asks| {
+            asks.iter()
+                .filter_map(|ask| ask.get("text").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sheet_data(pane_id: &str, pane: &Value, chats: &chat::Chats) -> Value {
     let field = |name: &str| pane.get(name).cloned().unwrap_or(Value::Null);
+    // A question that left the board takes its chat with it.
+    chats.keep_only(pane_id, &ask_texts(pane));
     json!({
+        "chat": {
+            "available": chat::Origin::of(pane).is_some(),
+            "asks": chats.asks_with_chats(pane_id),
+        },
         "pane": {
             "pane_id": field("pane_id"),
             "label": field("label"),
@@ -537,16 +565,8 @@ fn answer(
 ) -> HttpResponse {
     // A JSON content type cannot be sent cross-origin without a preflight,
     // which this server never grants.
-    if !request.content_type.starts_with("application/json") {
-        return HttpResponse::error(415, "answers must be posted as application/json");
-    }
-    let same_origin = request.origin.as_deref().is_none_or(|origin| {
-        origin
-            .strip_prefix("http://")
-            .is_some_and(|host| endpoint.serves_host(host))
-    });
-    if !same_origin {
-        return HttpResponse::error(403, "forbidden");
+    if let Err(refusal) = same_origin_json(request, endpoint) {
+        return refusal;
     }
     let Ok(body) = serde_json::from_slice::<AnswerBody>(&request.body) else {
         return HttpResponse::error(400, "回答の形式が正しくありません。");
@@ -555,9 +575,84 @@ fn answer(
         return HttpResponse::error(400, "回答が空です。");
     };
     match api.deliver(pane_id, &message) {
-        Ok(()) => HttpResponse::json(200, &json!({ "ok": true })),
+        Ok(()) => {
+            // An answered question needs no more talking over.
+            for answer in &body.answers {
+                api.chats().close(pane_id, &answer.question);
+            }
+            HttpResponse::json(200, &json!({ "ok": true }))
+        }
         Err(err) => HttpResponse::error(409, &err),
     }
+}
+
+/// Posts act on the user's agents, so they must come from the sheet itself.
+fn same_origin_json(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), HttpResponse> {
+    if !request.content_type.starts_with("application/json") {
+        return Err(HttpResponse::error(
+            415,
+            "answers must be posted as application/json",
+        ));
+    }
+    let same_origin = request.origin.as_deref().is_none_or(|origin| {
+        origin
+            .strip_prefix("http://")
+            .is_some_and(|host| endpoint.serves_host(host))
+    });
+    if same_origin {
+        Ok(())
+    } else {
+        Err(HttpResponse::error(403, "forbidden"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TalkBody {
+    ask: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// The chat about one question (`chat`): read it, add to it, stop the reply
+/// being written, or discard it.
+fn talk(
+    request: &HttpRequest,
+    endpoint: &Endpoint,
+    pane_id: &str,
+    action: &str,
+    api: &mut dyn SheetApi,
+) -> HttpResponse {
+    if let Err(refusal) = same_origin_json(request, endpoint) {
+        return refusal;
+    }
+    let Ok(body) = serde_json::from_slice::<TalkBody>(&request.body) else {
+        return HttpResponse::error(400, "形式が正しくありません。");
+    };
+    match action {
+        "chat-send" => {
+            let pane = match api.pane(pane_id) {
+                Ok(Some(pane)) => pane,
+                Ok(None) => return HttpResponse::error(404, "このペインはもうありません。"),
+                Err(err) => return HttpResponse::error(503, &err),
+            };
+            if !ask_texts(&pane).contains(&body.ask.as_str()) {
+                return HttpResponse::error(409, "この質問はもうボードにありません。");
+            }
+            let Some(origin) = chat::Origin::of(&pane) else {
+                return HttpResponse::error(
+                    409,
+                    "このペインのエージェントとは、まだ相談できません（Claude Code の会話だけが対象です）。",
+                );
+            };
+            if let Err(err) = api.chats().send(pane_id, &body.ask, &body.text, &origin) {
+                return HttpResponse::error(409, &err);
+            }
+        }
+        "chat-stop" => api.chats().stop(pane_id, &body.ask),
+        "chat-close" => api.chats().close(pane_id, &body.ask),
+        _ => {}
+    }
+    HttpResponse::json(200, &api.chats().view(pane_id, &body.ask))
 }
 
 /// The prompt the agent receives. Each answer repeats its question, so it
@@ -602,6 +697,10 @@ fn error_code(response: &Value) -> Option<&str> {
 }
 
 impl SheetApi for HerdrApi {
+    fn chats(&self) -> &chat::Chats {
+        chat::global()
+    }
+
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String> {
         let response = Self::request(Method::PaneGet(PaneTarget {
             pane_id: pane_id.to_string(),
@@ -643,14 +742,35 @@ impl SheetApi for HerdrApi {
 mod tests {
     use super::*;
 
-    #[derive(Default)]
     struct FakeApi {
         pane: Option<Value>,
         delivered: Vec<(String, String)>,
         refuse: Option<String>,
+        chats: chat::Chats,
+    }
+
+    impl Default for FakeApi {
+        /// Chats that keep nothing and can reach no agent.
+        fn default() -> Self {
+            let nowhere = std::env::temp_dir().join("herdr-sheet-test-nowhere");
+            Self {
+                pane: None,
+                delivered: Vec::new(),
+                refuse: None,
+                chats: chat::Chats::open(
+                    nowhere.join("chats.json"),
+                    nowhere.join("claude"),
+                    nowhere.join("claude-home"),
+                ),
+            }
+        }
     }
 
     impl SheetApi for FakeApi {
+        fn chats(&self) -> &chat::Chats {
+            &self.chats
+        }
+
         fn pane(&mut self, _: &str) -> Result<Option<Value>, String> {
             Ok(self.pane.clone())
         }
@@ -802,6 +922,66 @@ mod tests {
                     .to_string()
             )]
         );
+    }
+
+    #[test]
+    fn a_question_on_the_board_can_be_talked_over_only_with_a_claude_session() {
+        let asks = json!({"asks": [{"kind": "decide", "text": "Q1"}]});
+        let mut api = FakeApi {
+            pane: Some(json!({"pane_id": "w1:p2", "agent": "codex", "board": asks})),
+            ..FakeApi::default()
+        };
+        let data = body(&respond(
+            &get(&format!("{SHEET}/data")),
+            &endpoint(),
+            &mut api,
+        ));
+        assert_eq!(data["chat"], json!({"available": false, "asks": []}));
+        let send = |api: &mut FakeApi, ask: &str| {
+            let request = post(
+                &format!("{SHEET}/chat-send"),
+                json!({"ask": ask, "text": "なぜ？"}),
+            );
+            respond(&request, &endpoint(), api)
+        };
+        assert_eq!(send(&mut api, "Q1").status, 409);
+
+        api.pane = Some(json!({
+            "pane_id": "w1:p2", "cwd": "/repo", "board": asks,
+            "agent_session": {
+                "agent": "claude", "kind": "id",
+                "value": "11111111-1111-4111-8111-111111111111",
+            },
+        }));
+        let data = body(&respond(
+            &get(&format!("{SHEET}/data")),
+            &endpoint(),
+            &mut api,
+        ));
+        assert_eq!(data["chat"]["available"], true);
+        assert_eq!(send(&mut api, "not on the board").status, 409);
+        let cross_site = HttpRequest {
+            origin: Some("http://evil.example".into()),
+            ..post(
+                &format!("{SHEET}/chat-send"),
+                json!({"ask": "Q1", "text": "x"}),
+            )
+        };
+        assert_eq!(respond(&cross_site, &endpoint(), &mut api).status, 403);
+        assert_eq!(
+            respond(&get(&format!("{SHEET}/chat-send")), &endpoint(), &mut api).status,
+            405
+        );
+
+        // A chat nobody started reads as empty.
+        let view = respond(
+            &post(&format!("{SHEET}/chat"), json!({"ask": "Q1"})),
+            &endpoint(),
+            &mut api,
+        );
+        assert_eq!(view.status, 200);
+        assert_eq!(body(&view)["messages"], json!([]));
+        assert_eq!(body(&view)["running"], false);
     }
 
     #[test]

@@ -90,7 +90,44 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
 .btn { flex: none; font: inherit; font-weight: 700; border-radius: 9px; padding: 8px 16px; cursor: pointer; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn:disabled { opacity: .45; cursor: default; }
-@media (max-width: 520px) { .bar .in { flex-wrap: wrap; } .bar .msg { flex-basis: 100%; } .btn { flex: 1; } }
+@media (max-width: 520px) { .bar .in { flex-wrap: wrap; } .bar .msg { flex-basis: 100%; } .bar .btn { flex: 1; } }
+.head h2 { flex: 1; min-width: 0; }
+.talk {
+  flex: none; align-self: flex-start; position: relative; display: inline-flex; align-items: center; gap: 5px;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--muted); background: var(--card);
+  border: 1px solid var(--line); border-radius: 999px; padding: 3px 11px 3px 8px; cursor: pointer; white-space: nowrap;
+}
+.talk svg { width: 16px; height: 16px; flex: none; }
+.talk:hover, .talk.on { color: var(--accent); border-color: var(--accent); }
+.talk.on { background: var(--soft); }
+.talk.has::after { content: ""; position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); border: 2px solid var(--card); }
+.chat {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 5; width: min(440px, 100vw); display: flex; flex-direction: column;
+  background: var(--card); border-left: 1px solid var(--line); box-shadow: -8px 0 28px rgba(0, 0, 0, .12);
+}
+.chat[hidden] { display: none; }
+.chat-head { display: flex; gap: 10px; align-items: flex-start; padding: 14px 14px 12px 18px; border-bottom: 1px solid var(--line); }
+.chat-head .about { flex: 1; min-width: 0; }
+.chat-kicker { font-size: 12px; font-weight: 700; color: var(--accent); letter-spacing: .04em; }
+.chat-title { font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.chat-x { flex: none; width: 34px; height: 34px; font: inherit; font-size: 20px; line-height: 1; color: var(--muted); background: none; border: 0; border-radius: 8px; cursor: pointer; }
+.chat-x:hover { background: var(--code); color: var(--ink); }
+.chat-log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.chat-empty { margin: auto 0; color: var(--muted); font-size: 13px; }
+.chat-empty b { display: block; color: var(--ink); font-size: 15px; margin-bottom: 4px; }
+.msg-user { align-self: flex-end; max-width: 88%; background: var(--soft); border-radius: 14px 14px 4px 14px; padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-agent { align-self: stretch; margin: 0; }
+.chat-wait { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
+.chat-wait i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: blink 1.1s ease-in-out infinite; }
+@keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+.chat-err { color: var(--decide); background: var(--decide-bg); border-radius: 8px; padding: 8px 12px; font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.chat-foot { border-top: 1px solid var(--line); padding: 12px 14px calc(12px + env(safe-area-inset-bottom)) 18px; }
+.chat-in { display: flex; gap: 8px; align-items: flex-end; }
+.chat-in textarea { min-height: 44px; max-height: 180px; }
+.chat-in .btn { height: 44px; }
+.chat-note { display: flex; gap: 12px; justify-content: space-between; align-items: baseline; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.chat-note .link { flex: none; font-size: 12px; color: var(--muted); }
+@media (min-width: 1280px) { body.chatting .wrap { margin-right: calc(440px + max(24px, (100vw - 440px - 780px) / 2)); } body.chatting .bar { right: 440px; } }
 </style>
 </head>
 <body>
@@ -114,6 +151,23 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
   <button class="btn" id="copy" type="button" disabled>コピー</button>
   <button class="btn primary" id="send" type="button" disabled>回答を送信</button>
 </div></div>
+<aside class="chat" id="chat" hidden aria-label="この質問について相談">
+  <div class="chat-head">
+    <div class="about"><div class="chat-kicker">この質問について相談</div><div class="chat-title" id="chatTitle"></div></div>
+    <button class="chat-x" id="chatHide" type="button" aria-label="閉じる" title="閉じる（相談は残ります）">×</button>
+  </div>
+  <div class="chat-log" id="chatLog"></div>
+  <div class="chat-foot">
+    <div class="chat-in">
+      <textarea id="chatText" rows="1" placeholder="聞きたいことを書く（Enter で送信）"></textarea>
+      <button class="btn primary" id="chatSend" type="button">送信</button>
+    </div>
+    <div class="chat-note">
+      <span>元の会話には残りません。回答を送ると、この相談は消えます。</span>
+      <button class="link" id="chatDrop" type="button">相談を消す</button>
+    </div>
+  </div>
+</aside>
 <script>
 /*md:start*/
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -266,12 +320,17 @@ function card(ask) {
   const isDo = ask.kind === 'do';
   const options = ask.options && ask.options.length ? ask.options : (isDo ? ['やりました'] : []);
   el.innerHTML =
-    '<div class="head"><span class="chip ' + (isDo ? 'do' : 'decide') + '">' + (isDo ? 'お願い' : '判断') + '</span><h2></h2></div>' +
+    '<div class="head"><span class="chip ' + (isDo ? 'do' : 'decide') + '">' + (isDo ? 'お願い' : '判断') + '</span><h2></h2>' +
+    '<button class="talk" type="button" hidden title="答える前に、この質問について聞く（元の会話には残りません）">' +
+    '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M4.5 3.5h11a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-4 3v-3h-.5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z"/>' +
+    '<path d="M8.2 7.4a1.9 1.9 0 1 1 2.6 1.8c-.5.3-.8.6-.8 1.2"/><path d="M10 12.4v.1"/></svg>相談</button></div>' +
     (ask.detail ? '<div class="detail">' + md(ask.detail) + '</div>'
       : '<div class="detail none">詳しい説明は書かれていません。足りなければ、下に「説明がほしい」と書いて送ってください。</div>') +
     '<div class="answer"><div class="options"></div><textarea></textarea></div>' +
     '<div class="sentbox"><div class="label"></div><pre></pre><button class="link" type="button">書き直す</button></div>';
   el.querySelector('h2').textContent = ask.text;
+  el.querySelector('.talk').addEventListener('click', () => (chatAsk === ask.text ? hideChat() : openChat(ask.text)));
   const area = el.querySelector('textarea');
   area.placeholder = isDo ? '結果やメモ（任意）' : (options.length ? '補足や条件があれば書く' : '回答を書く');
   area.value = state.text || '';
@@ -335,7 +394,8 @@ function render(data) {
     [pane.agent, pane.cwd].filter(Boolean).map((part) => ' · ' + esc(part)).join('');
   const board = data.board || {};
   const signature = JSON.stringify(board);
-  if (signature === shown) return;
+  chatInfo = data.chat || {};
+  if (signature === shown) { paintTalk(); return; }
   shown = signature;
   asks = board.asks || [];
 
@@ -354,6 +414,8 @@ function render(data) {
   const main = $('asks');
   const same = main.children.length === nodes.length && nodes.every((node, at) => main.children[at] === node);
   if (!same) main.replaceChildren(...nodes);
+  paintTalk();
+  if (chatAsk !== null && !keys.has(chatAsk)) hideChat();
 
   $('noteCard').hidden = !asks.length;
   $('notice').hidden = asks.length > 0;
@@ -417,6 +479,7 @@ async function send() {
     }
     $('note').value = '';
     save();
+    if (answers.some((answer) => answer.question === chatAsk)) hideChat();
     setMsg('エージェントに送りました。', 'ok');
   } catch (err) {
     setMsg(err.message + '　「コピー」でペインに貼り付けることもできます。', 'err');
@@ -438,7 +501,147 @@ $('copy').addEventListener('click', async () => {
 });
 $('note').addEventListener('input', () => { refresh(); grow($('note')); });
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && chatAsk !== null) { hideChat(); return; }
+  if (event.target === $('chatText')) return;
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); send(); }
+});
+
+// The chat about one question: a copy of the agent's session answers, so
+// nothing said here reaches the session itself.
+let chatInfo = {};
+let chatAsk = null;
+let chatShown = '';
+let chatBusy = false;
+let chatTimer = 0;
+
+function paintTalk() {
+  const open = new Set(chatInfo.asks || []);
+  for (const [key, entry] of cards) {
+    const button = entry.el.querySelector('.talk');
+    button.hidden = !chatInfo.available && !open.has(key);
+    button.classList.toggle('has', open.has(key));
+    button.classList.toggle('on', key === chatAsk);
+  }
+}
+
+async function chatCall(action, extra) {
+  const response = await fetch(base + '/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ ask: chatAsk }, extra)),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || 'うまくいきませんでした (' + response.status + ')');
+  return result;
+}
+
+function paintChat(view, problem) {
+  const signature = JSON.stringify([view, problem || '']);
+  if (signature === chatShown) return;
+  chatShown = signature;
+  const log = $('chatLog');
+  const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  const messages = view.messages || [];
+  let html = '';
+  if (!messages.length && !view.running) {
+    html += '<div class="chat-empty"><b>答える前に、気になることを聞けます</b>' +
+      'この質問を書いたエージェントが、それまでの会話の内容を踏まえて答えます。ファイルを読んで調べることはできますが、変更はしません。' +
+      '長い会話ほど、最初の返事に時間がかかります。</div>';
+  }
+  for (const message of messages) {
+    html += message.role === 'user'
+      ? '<div class="msg-user">' + esc(message.text) + '</div>'
+      : '<div class="detail msg-agent">' + md(message.text) + '</div>';
+  }
+  if (view.running) {
+    if (view.partial) html += '<div class="detail msg-agent">' + md(view.partial) + '</div>';
+    html += '<div class="chat-wait"><i></i>' + esc(view.activity ? '調べています（' + view.activity + '）' : (view.partial ? '書いています' : '考えています')) + '</div>';
+  }
+  const error = problem || view.error;
+  if (error) html += '<div class="chat-err">' + esc(error) + '</div>';
+  log.innerHTML = html;
+  if (pinned) log.scrollTop = log.scrollHeight;
+  chatBusy = Boolean(view.running);
+  $('chatSend').textContent = chatBusy ? '止める' : '送信';
+  $('chatSend').classList.toggle('primary', !chatBusy);
+  $('chatDrop').hidden = !messages.length;
+}
+
+async function pollChat() {
+  clearTimeout(chatTimer);
+  const ask = chatAsk;
+  if (ask === null) return;
+  let running = true;
+  try {
+    const view = await chatCall('chat');
+    if (ask !== chatAsk) return;
+    paintChat(view);
+    running = view.running;
+  } catch (_) { /* the page's own poll reports a lost connection */ }
+  if (running) chatTimer = setTimeout(pollChat, 700);
+}
+
+function openChat(ask) {
+  chatAsk = ask;
+  chatShown = '';
+  $('chatTitle').textContent = ask;
+  $('chatLog').innerHTML = '';
+  $('chat').hidden = false;
+  document.body.classList.add('chatting');
+  paintTalk();
+  pollChat();
+  $('chatText').focus();
+}
+
+function hideChat() {
+  clearTimeout(chatTimer);
+  chatAsk = null;
+  $('chat').hidden = true;
+  document.body.classList.remove('chatting');
+  paintTalk();
+}
+
+async function chatAct(action, extra) {
+  try {
+    paintChat(await chatCall(action, extra));
+    return true;
+  } catch (err) {
+    paintChat(JSON.parse(chatShown || '[{}]')[0], err.message);
+    return false;
+  } finally {
+    pollChat();
+    load();
+  }
+}
+
+async function chatSubmit() {
+  if (chatBusy) { chatAct('chat-stop'); return; }
+  const area = $('chatText');
+  const text = area.value.trim();
+  if (!text) return;
+  area.value = '';
+  growChat();
+  if (!(await chatAct('chat-send', { text })) && !area.value) { area.value = text; growChat(); }
+}
+
+function growChat() {
+  const area = $('chatText');
+  area.style.height = 'auto';
+  area.style.height = Math.min(180, Math.max(44, area.scrollHeight + 2)) + 'px';
+}
+
+$('chatSend').addEventListener('click', chatSubmit);
+$('chatHide').addEventListener('click', hideChat);
+$('chatDrop').addEventListener('click', async () => {
+  if (!confirm('この相談を消しますか？（元の会話には影響しません）')) return;
+  if (await chatAct('chat-close')) hideChat();
+});
+$('chatText').addEventListener('input', growChat);
+$('chatText').addEventListener('keydown', (event) => {
+  // Enter while the input method is composing only confirms the text.
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  chatSubmit();
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
 load();
