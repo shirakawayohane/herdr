@@ -294,6 +294,52 @@ impl Chats {
         }
     }
 
+    /// The session of a Claude Code background job a pane shows: through
+    /// `claude attach <job>`, or an interactive session parked on a job in
+    /// agent view. Claude keeps each job's session in `jobs/<job>/state.json`.
+    pub(super) fn claude_background_session(&self, processes: &[Value]) -> Option<String> {
+        let home = &self.0.tools.claude_home;
+        let read = |path: PathBuf| -> Option<Value> {
+            serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        };
+        processes.iter().find_map(|process| {
+            let argv = process
+                .get("argv")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>();
+            let program = argv.first()?;
+            if program.rsplit('/').next() != Some("claude") {
+                return None;
+            }
+            let job = match argv.iter().position(|arg| *arg == "attach") {
+                Some(at) => argv[at + 1..]
+                    .iter()
+                    .find(|arg| !arg.starts_with('-'))?
+                    .to_string(),
+                None => {
+                    let pid = process.get("pid")?.as_u64()?;
+                    let session = read(home.join("sessions").join(format!("{pid}.json")))?;
+                    session.get("parkedJobId")?.as_str()?.to_string()
+                }
+            };
+            if is_session_id(&job) {
+                return Some(job);
+            }
+            let plain = !job.is_empty()
+                && job
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+            if !plain {
+                return None;
+            }
+            let state = read(home.join("jobs").join(&job).join("state.json"))?;
+            let id = state.get("sessionId")?.as_str()?;
+            is_session_id(id).then(|| id.to_string())
+        })
+    }
+
     /// The questions of a pane that have a chat.
     pub(super) fn asks_with_chats(&self, pane_id: &str) -> Vec<String> {
         self.state()
@@ -1431,6 +1477,49 @@ exec sleep 30
         wait_until(&chats, |view| view["partial"] == "途中まで");
         chats.close("w1:p2", "Q1");
         wait_for_file_to_go(&sandbox.fork_file());
+    }
+
+    #[test]
+    fn a_pane_attached_to_a_claude_background_job_shows_that_jobs_session() {
+        let sandbox = Sandbox::new("bg", "exit 1");
+        let chats = sandbox.chats();
+        let claude = sandbox.dir.join("claude");
+        std::fs::create_dir_all(claude.join("jobs/a2f200c9")).unwrap();
+        std::fs::write(
+            claude.join("jobs/a2f200c9/state.json"),
+            format!(r#"{{"sessionId":"{FORK}","forkParentSessionId":"{ORIGIN}"}}"#),
+        )
+        .unwrap();
+        std::fs::create_dir_all(claude.join("sessions")).unwrap();
+        std::fs::write(
+            claude.join("sessions/4242.json"),
+            r#"{"pid":4242,"parkedJobId":"a2f200c9"}"#,
+        )
+        .unwrap();
+        let process = |pid: u64, argv: &[&str]| json!({"pid": pid, "argv": argv});
+        let session = |processes: &[Value]| chats.claude_background_session(processes);
+
+        assert_eq!(
+            session(&[
+                process(1, &["/bin/zsh"]),
+                process(2, &["/Users/me/.local/bin/claude", "attach", "a2f200c9"]),
+            ]),
+            Some(FORK.into())
+        );
+        // An interactive session parked on the job in agent view.
+        assert_eq!(session(&[process(4242, &["claude"])]), Some(FORK.into()));
+        assert_eq!(
+            session(&[process(7, &["claude", "attach", ORIGIN])]),
+            Some(ORIGIN.into())
+        );
+        for processes in [
+            vec![process(4243, &["claude"])],
+            vec![process(8, &["claude", "attach", "unknown1"])],
+            vec![process(9, &["claude", "attach", "../jobs/a2f200c9"])],
+            vec![process(10, &["vim", "attach", "a2f200c9"])],
+        ] {
+            assert_eq!(session(&processes), None, "{processes:?}");
+        }
     }
 
     #[test]

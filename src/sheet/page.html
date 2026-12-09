@@ -511,6 +511,7 @@ document.addEventListener('keydown', (event) => {
 let chatInfo = {};
 let chatAsk = null;
 let chatShown = '';
+let chatProblem = '';
 let chatBusy = false;
 let chatTimer = 0;
 
@@ -575,7 +576,7 @@ async function pollChat() {
   try {
     const view = await chatCall('chat');
     if (ask !== chatAsk) return;
-    paintChat(view);
+    paintChat(view, chatProblem);
     running = view.running;
   } catch (_) { /* the page's own poll reports a lost connection */ }
   if (running) chatTimer = setTimeout(pollChat, 700);
@@ -584,6 +585,7 @@ async function pollChat() {
 function openChat(ask) {
   chatAsk = ask;
   chatShown = '';
+  chatProblem = '';
   $('chatTitle').textContent = ask;
   $('chatLog').innerHTML = '';
   $('chat').hidden = false;
@@ -603,10 +605,13 @@ function hideChat() {
 
 async function chatAct(action, extra) {
   try {
+    chatProblem = '';
     paintChat(await chatCall(action, extra));
     return true;
   } catch (err) {
-    paintChat(JSON.parse(chatShown || '[{}]')[0], err.message);
+    // Kept until the next action, so the poll that follows does not wipe it.
+    chatProblem = err.message;
+    paintChat(JSON.parse(chatShown || '[{}]')[0], chatProblem);
     return false;
   } finally {
     pollChat();

@@ -34,7 +34,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::api::client::ApiClient;
-use crate::api::schema::{AgentPromptParams, Method, PaneSendInputParams, PaneTarget, Request};
+use crate::api::schema::{
+    AgentPromptParams, Method, PaneProcessInfoParams, PaneSendInputParams, PaneTarget, Request,
+};
 
 mod chat;
 
@@ -705,7 +707,38 @@ impl SheetApi for HerdrApi {
         let response = Self::request(Method::PaneGet(PaneTarget {
             pane_id: pane_id.to_string(),
         }))?;
-        Ok(response.pointer("/result/pane").cloned())
+        let Some(mut pane) = response.pointer("/result/pane").cloned() else {
+            return Ok(None);
+        };
+        // A Claude Code background session (a `/fork` copy, or one sent to
+        // the background) runs in Claude's daemon, so its hooks never tell
+        // Herdr which session the pane shows; the pane's `claude attach` does.
+        let unknown_claude = pane.get("agent").and_then(Value::as_str) == Some("claude")
+            && pane.get("agent_session").is_none_or(Value::is_null);
+        if unknown_claude {
+            let processes = Self::request(Method::PaneProcessInfo(PaneProcessInfoParams {
+                pane_id: Some(pane_id.to_string()),
+            }))
+            .ok()
+            .and_then(|response| {
+                response
+                    .pointer("/result/process_info/foreground_processes")
+                    .cloned()
+            });
+            let session = processes
+                .as_ref()
+                .and_then(Value::as_array)
+                .and_then(|processes| self.chats().claude_background_session(processes));
+            if let Some(session) = session {
+                pane["agent_session"] = json!({
+                    "agent": "claude",
+                    "kind": "id",
+                    "source": "herdr:claude-job",
+                    "value": session,
+                });
+            }
+        }
+        Ok(Some(pane))
     }
 
     fn deliver(&mut self, pane_id: &str, text: &str) -> Result<(), String> {
