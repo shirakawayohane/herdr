@@ -340,6 +340,84 @@ impl Chats {
         })
     }
 
+    /// The Codex session a pane shows. `reported` is the session Herdr was
+    /// told about, which stays on the parent after `/fork`, and is another
+    /// pane's session when a background Codex server's hook reported it.
+    /// In order:
+    /// - a session id in the title (`thread-id` in Codex's `/title`);
+    /// - the conversation the pane's Codex last wrote to among those it has
+    ///   open (`open_files`): Codex running in the pane keeps a fork and its
+    ///   parent open, while one attached to a background server opens none;
+    /// - the session whose name and folder the title shows ("thread name |
+    ///   project"), the one written to last if a fork shares the name;
+    /// - the reported session, unless the title should have named it.
+    pub(super) fn codex_session(
+        &self,
+        title: &str,
+        reported: Option<&str>,
+        open_files: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Option<String> {
+        let parts = title
+            .split(" | ")
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if let Some(id) = parts
+            .iter()
+            .find(|part| is_session_id(part) && self.codex_session_file(part).is_some())
+        {
+            return Some(id.to_string());
+        }
+        let sessions = self.0.tools.codex_home.join("sessions");
+        let opened = open_files()
+            .into_iter()
+            .filter(|file| file.starts_with(&sessions))
+            .filter_map(|file| {
+                let name = file.file_name()?.to_str()?;
+                let id = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+                let id = id.get(id.len().checked_sub(36)?..)?.to_string();
+                // A subagent's conversation is not the one on screen.
+                let source =
+                    first_value(&file, 1, |entry| entry.get("payload")?.get("thread_source"));
+                (is_session_id(&id) && source.as_deref() != Some("subagent")).then_some((id, file))
+            })
+            .collect::<Vec<_>>();
+        if let Some(id) = last_written(&opened) {
+            return Some(id);
+        }
+        let index = std::fs::read_to_string(self.0.tools.codex_home.join("session_index.jsonl"))
+            .unwrap_or_default();
+        // Renaming appends a line, so a session's last line has its name.
+        let mut names = std::collections::HashMap::new();
+        for entry in index
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            if let (Some(id), Some(name)) = (entry["id"].as_str(), entry["thread_name"].as_str()) {
+                names.insert(id.to_string(), name.trim().to_string());
+            }
+        }
+        let named = names
+            .iter()
+            .filter(|(id, name)| is_session_id(id) && parts.contains(&name.as_str()))
+            .filter_map(|(id, _)| Some((id.clone(), self.codex_session_file(id)?)))
+            .filter(|(_, file)| {
+                let cwd = first_value(file, 1, |entry| entry.get("payload")?.get("cwd"))
+                    .unwrap_or_default();
+                Path::new(&cwd)
+                    .components()
+                    .filter_map(|part| part.as_os_str().to_str())
+                    .any(|folder| parts.contains(&folder))
+            })
+            .collect::<Vec<_>>();
+        last_written(&named).or_else(|| {
+            // The title names no session: nothing to check the report with.
+            reported
+                .filter(|id| is_session_id(id) && (!names.contains_key(*id) || parts.is_empty()))
+                .map(str::to_string)
+        })
+    }
+
     /// The questions of a pane that have a chat.
     pub(super) fn asks_with_chats(&self, pane_id: &str) -> Vec<String> {
         self.state()
@@ -699,6 +777,20 @@ fn first_value(
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
         .find_map(|entry| Some(pick(&entry)?.as_str()?.to_string()))
+}
+
+/// The session whose file was written to last; the newer one on a tie,
+/// since Codex's ids begin with their creation time.
+fn last_written(sessions: &[(String, PathBuf)]) -> Option<String> {
+    sessions
+        .iter()
+        .max_by_key(|(id, file)| {
+            let written = std::fs::metadata(file)
+                .and_then(|meta| meta.modified())
+                .ok();
+            (written, id.clone())
+        })
+        .map(|(id, _)| id.clone())
 }
 
 /// A command for an agent, without the variables that would tie it to a pane.
@@ -1520,6 +1612,112 @@ exec sleep 30
         ] {
             assert_eq!(session(&processes), None, "{processes:?}");
         }
+    }
+
+    #[test]
+    fn a_codex_pane_shows_the_session_it_has_open_or_its_title_names() {
+        let sandbox = Sandbox::new("codex-title", "exit 1");
+        let chats = sandbox.chats();
+        const PARENT: &str = "01a25a55-3d70-79d2-97c1-99737867b93b";
+        const COPY: &str = "01a25a58-578a-7593-b14d-150b9115363e";
+        const HELPER: &str = "01a25a59-0000-7000-8000-000000000000";
+        const OTHER: &str = "01a2599b-7ae4-7b02-acf4-b9b5e9078a29";
+        let day = sandbox.dir.join("codex/sessions/2026/12/09");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = |id: &str| day.join(format!("rollout-2026-12-09T10-00-00-{id}.jsonl"));
+        for (id, cwd, source) in [
+            (PARENT, "/work/fk", "user"),
+            (COPY, "/work/fk", "user"),
+            (HELPER, "/work/fk", "subagent"),
+            (OTHER, "/work/ultemist/.worktrees/rook", "user"),
+        ] {
+            std::fs::write(
+                file(id),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":\
+                     {{\"cwd\":\"{cwd}\",\"thread_source\":\"{source}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let written = |id: &str, seconds_ago: u64| {
+            std::fs::File::options()
+                .append(true)
+                .open(file(id))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago))
+                .unwrap();
+        };
+        written(PARENT, 60);
+        written(COPY, 30);
+        written(HELPER, 1);
+        std::fs::write(
+            sandbox.dir.join("codex/session_index.jsonl"),
+            format!(
+                "{{\"id\":\"{OTHER}\",\"thread_name\":\"調べる\"}}\n\
+                 {{\"id\":\"{OTHER}\",\"thread_name\":\"ノックバックを調べる\"}}\n\
+                 {{\"id\":\"{PARENT}\",\"thread_name\":\"返答する\"}}\n\
+                 {{\"id\":\"{COPY}\",\"thread_name\":\"返答する\"}}\n"
+            ),
+        )
+        .unwrap();
+        let session = |title: &str, reported: Option<&str>, open: Vec<PathBuf>| {
+            chats.codex_session(title, reported, move || open)
+        };
+
+        // An id in the title settles it, whatever was reported.
+        assert_eq!(
+            session(
+                &format!("返答する | fk | {COPY}"),
+                Some(PARENT),
+                vec![file(PARENT)]
+            ),
+            Some(COPY.into())
+        );
+        // After /fork the pane's Codex has both open and writes to the copy,
+        // while the report stays on the parent; a subagent does not count.
+        let both = vec![
+            file(PARENT),
+            file(COPY),
+            file(HELPER),
+            PathBuf::from("/elsewhere/rollout-x-01a25a5f-0000-7000-8000-000000000000.jsonl"),
+        ];
+        assert_eq!(session("", Some(PARENT), both.clone()), Some(COPY.into()));
+        written(PARENT, 0);
+        assert_eq!(session("", Some(PARENT), both), Some(PARENT.into()));
+        written(PARENT, 60);
+        // Attached to a background server, the pane opens nothing: the title's
+        // name and folder, under the latest name.
+        assert_eq!(
+            session(
+                "[ ! ] Action Required | ノックバックを調べる | ultemist",
+                None,
+                Vec::new()
+            ),
+            Some(OTHER.into())
+        );
+        assert_eq!(session("調べる | ultemist", None, Vec::new()), None);
+        assert_eq!(
+            session("ノックバックを調べる | ultemist", Some(PARENT), Vec::new()),
+            Some(OTHER.into())
+        );
+        // A copy keeps its parent's name: the one written to last.
+        assert_eq!(
+            session("返答する | fk", Some(PARENT), Vec::new()),
+            Some(COPY.into())
+        );
+        // A title naming no session leaves the report as it is, unless the
+        // reported session has a name the title would show.
+        assert_eq!(session("fk", Some(COPY), Vec::new()), None);
+        assert_eq!(session("", Some(COPY), Vec::new()), Some(COPY.into()));
+        assert_eq!(
+            session(
+                "fk",
+                Some("01a00000-0000-7000-8000-000000000000"),
+                Vec::new()
+            ),
+            Some("01a00000-0000-7000-8000-000000000000".into())
+        );
     }
 
     #[test]

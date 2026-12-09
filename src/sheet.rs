@@ -694,6 +694,51 @@ impl HerdrApi {
     }
 }
 
+/// The files the pane's Codex has open, to tell a forked session from its
+/// parent: Codex running in the pane keeps both open after `/fork`.
+fn codex_open_files(pane_id: &str) -> Vec<PathBuf> {
+    let processes = HerdrApi::request(Method::PaneProcessInfo(PaneProcessInfoParams {
+        pane_id: Some(pane_id.to_string()),
+    }))
+    .ok()
+    .and_then(|response| {
+        response
+            .pointer("/result/process_info/foreground_processes")
+            .cloned()
+    })
+    .unwrap_or_default();
+    let pids = processes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|process| {
+            process
+                .pointer("/argv/0")
+                .and_then(Value::as_str)
+                .is_some_and(|program| program.rsplit('/').next() == Some("codex"))
+        })
+        .filter_map(|process| process.get("pid").and_then(Value::as_u64))
+        .map(|pid| pid.to_string())
+        .collect::<Vec<_>>();
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let listed = std::process::Command::new("lsof")
+        .args(["-n", "-P", "-Fn", "-p", &pids.join(",")])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(listed) = listed else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .filter(|name| name.ends_with(".jsonl"))
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn error_code(response: &Value) -> Option<&str> {
     response.pointer("/error/code").and_then(Value::as_str)
 }
@@ -710,6 +755,35 @@ impl SheetApi for HerdrApi {
         let Some(mut pane) = response.pointer("/result/pane").cloned() else {
             return Ok(None);
         };
+        // What Herdr was told is stale after Codex's `/fork`, and wrong when
+        // a background Codex server's hook reported another pane's session:
+        // the files the pane's Codex has open, or its title, tell instead.
+        if pane.get("agent").and_then(Value::as_str) == Some("codex") {
+            let title = pane
+                .get("terminal_title_stripped")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let reported = pane
+                .pointer("/agent_session/value")
+                .and_then(Value::as_str)
+                .filter(|_| pane.pointer("/agent_session/agent") == Some(&json!("codex")))
+                .map(str::to_string);
+            let open_files = || codex_open_files(pane_id);
+            pane["agent_session"] =
+                match self
+                    .chats()
+                    .codex_session(&title, reported.as_deref(), open_files)
+                {
+                    Some(session) => json!({
+                        "agent": "codex",
+                        "kind": "id",
+                        "source": "herdr:codex-title",
+                        "value": session,
+                    }),
+                    None => Value::Null,
+                };
+        }
         // A Claude Code background session (a `/fork` copy, or one sent to
         // the background) runs in Claude's daemon, so its hooks never tell
         // Herdr which session the pane shows; the pane's `claude attach` does.
