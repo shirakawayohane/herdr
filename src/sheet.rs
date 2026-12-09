@@ -641,7 +641,7 @@ fn talk(
             let Some(origin) = chat::Origin::of(&pane) else {
                 return HttpResponse::error(
                     409,
-                    "このペインのエージェントとは、まだ相談できません（Claude Code の会話だけが対象です）。",
+                    "このペインのエージェントとは相談できません（Herdr が会話を把握している Claude Code・Codex・agy だけが対象です）。",
                 );
             };
             if let Err(err) = api.chats().send(pane_id, &body.ask, &body.text, &origin) {
@@ -759,8 +759,14 @@ mod tests {
                 refuse: None,
                 chats: chat::Chats::open(
                     nowhere.join("chats.json"),
-                    nowhere.join("claude"),
-                    nowhere.join("claude-home"),
+                    chat::Tools {
+                        claude: nowhere.join("claude"),
+                        claude_home: nowhere.join("claude-home"),
+                        codex: nowhere.join("codex"),
+                        codex_home: nowhere.join("codex-home"),
+                        agy: nowhere.join("agy"),
+                        agy_home: nowhere.join("agy-home"),
+                    },
                 ),
             }
         }
@@ -925,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn a_question_on_the_board_can_be_talked_over_only_with_a_claude_session() {
+    fn a_question_on_the_board_can_be_talked_over_only_with_a_session_herdr_knows() {
         let asks = json!({"asks": [{"kind": "decide", "text": "Q1"}]});
         let mut api = FakeApi {
             pane: Some(json!({"pane_id": "w1:p2", "agent": "codex", "board": asks})),
