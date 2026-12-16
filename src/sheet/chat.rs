@@ -6,7 +6,9 @@
 //! copy knows everything the agent knew when it asked, and later messages
 //! resume the copy. The original session's record is never written to. The
 //! copy may read and search but not change anything, and it is deleted when
-//! its question is answered, leaves the board, or the user discards the chat.
+//! its question is answered, has been off the board for a day (`super::asks`),
+//! or the user discards the chat. A chat belongs to its question's key, so
+//! it survives the agent rewording the question.
 //!
 //! Each agent forks its own way: Claude Code with `claude -p --resume <session>
 //! --fork-session`, Codex with `codex exec fork`, and Antigravity, whose
@@ -190,6 +192,7 @@ struct Message {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Chat {
     pane_id: String,
+    /// The question's key (`super::asks`): the text it had when first seen.
     ask: String,
     #[serde(default)]
     agent: Agent,
@@ -445,10 +448,12 @@ impl Chats {
     }
 
     /// Adds the user's message and starts the reply.
+    /// `ask` is the question's key; `question` its text now.
     pub(super) fn send(
         &self,
         pane_id: &str,
         ask: &str,
+        question: &str,
         text: &str,
         origin: &Origin,
     ) -> Result<(), String> {
@@ -500,7 +505,7 @@ impl Chats {
             fork: chat.fork.clone(),
             prompt: match chat.fork {
                 Some(_) => text.clone(),
-                None => first_prompt(ask, &text),
+                None => first_prompt(question, &text),
             },
             cwd: self.session_cwd(chat.agent, &chat.origin, &origin.pane_cwd),
             child: Arc::new(Mutex::new(None)),
@@ -574,7 +579,7 @@ impl Chats {
         self.close_where(|chat| chat.pane_id == pane_id && chat.ask == ask);
     }
 
-    /// Discards the chats of a pane whose question is no longer on its board.
+    /// Discards the chats of a pane whose question the sheet no longer keeps.
     pub(super) fn keep_only(&self, pane_id: &str, asks: &[&str]) {
         self.close_where(|chat| chat.pane_id == pane_id && !asks.contains(&chat.ask.as_str()));
     }
@@ -1456,7 +1461,7 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
         let sandbox = Sandbox::new("fork", REPLY);
         let chats = sandbox.chats();
         chats
-            .send("w1:p2", "Q1", "案Aの弱点は？", &origin())
+            .send("w1:p2", "Q1", "Q1", "案Aの弱点は？", &origin())
             .unwrap();
         let view = wait_until(&chats, idle);
         assert_eq!(
@@ -1469,7 +1474,9 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
         assert_eq!(view["error"], Value::Null);
         assert_eq!(chats.asks_with_chats("w1:p2"), ["Q1"]);
 
-        chats.send("w1:p2", "Q1", "案Bは？", &origin()).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "案Bは？", &origin())
+            .unwrap();
         wait_until(&chats, |view| {
             idle(view) && view["messages"].as_array().unwrap().len() == 4
         });
@@ -1508,7 +1515,9 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
     fn chats_survive_a_restart_and_closing_one_deletes_its_copy_only() {
         let sandbox = Sandbox::new("close", REPLY);
         let chats = sandbox.chats();
-        chats.send("w1:p2", "Q1", "教えて", &origin()).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "教えて", &origin())
+            .unwrap();
         wait_until(&chats, idle);
         assert!(sandbox.fork_file().is_file());
 
@@ -1536,12 +1545,16 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
     fn a_failed_reply_is_shown_and_the_chat_can_be_tried_again() {
         let sandbox = Sandbox::new("fail", "echo 'No conversation found' >&2\nexit 1");
         let chats = sandbox.chats();
-        chats.send("w1:p2", "Q1", "教えて", &origin()).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "教えて", &origin())
+            .unwrap();
         let view = wait_until(&chats, idle);
         assert_eq!(view["error"], "No conversation found");
         assert_eq!(view["messages"].as_array().unwrap().len(), 1);
-        assert!(chats.send("w1:p2", "Q1", "  ", &origin()).is_err());
-        chats.send("w1:p2", "Q1", "もう一度", &origin()).unwrap();
+        assert!(chats.send("w1:p2", "Q1", "Q1", "  ", &origin()).is_err());
+        chats
+            .send("w1:p2", "Q1", "Q1", "もう一度", &origin())
+            .unwrap();
         assert_eq!(chats.view("w1:p2", "Q1")["error"], Value::Null);
         wait_until(&chats, idle);
     }
@@ -1555,9 +1568,13 @@ exec sleep 30
 "#;
         let sandbox = Sandbox::new("stop", slow);
         let chats = sandbox.chats();
-        chats.send("w1:p2", "Q1", "教えて", &origin()).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "教えて", &origin())
+            .unwrap();
         wait_until(&chats, |view| view["partial"] == "途中まで");
-        assert!(chats.send("w1:p2", "Q1", "まだ？", &origin()).is_err());
+        assert!(chats
+            .send("w1:p2", "Q1", "Q1", "まだ？", &origin())
+            .is_err());
         chats.stop("w1:p2", "Q1");
         let view = wait_until(&chats, idle);
         assert_eq!(
@@ -1565,7 +1582,9 @@ exec sleep 30
             "途中まで\n\n（ここで止めました）"
         );
 
-        chats.send("w1:p2", "Q1", "続けて", &origin()).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "続けて", &origin())
+            .unwrap();
         wait_until(&chats, |view| view["partial"] == "途中まで");
         chats.close("w1:p2", "Q1");
         wait_for_file_to_go(&sandbox.fork_file());
@@ -1738,11 +1757,13 @@ echo '{{"type":"turn.completed","usage":{{}}}}'
         let sandbox = Sandbox::new("codex", "exit 1").with(Agent::Codex, &codex);
         let chats = sandbox.chats();
         let origin = origin_of(Agent::Codex);
-        chats.send("w1:p2", "Q1", "案Aの弱点は？", &origin).unwrap();
+        chats
+            .send("w1:p2", "Q1", "Q1", "案Aの弱点は？", &origin)
+            .unwrap();
         let view = wait_until(&chats, idle);
         assert_eq!(view["messages"][1]["text"], "調べます。\n\n案Aは速いです。");
         assert_eq!(view["error"], Value::Null);
-        chats.send("w1:p2", "Q1", "案Bは？", &origin).unwrap();
+        chats.send("w1:p2", "Q1", "Q1", "案Bは？", &origin).unwrap();
         wait_until(&chats, |view| {
             idle(view) && view["messages"].as_array().unwrap().len() == 4
         });
@@ -1810,12 +1831,12 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"速�
         let chats = sandbox.chats();
         let origin = origin_of(Agent::Agy);
         chats
-            .send("w1:p2", "Q1", "-案Aの弱点は？", &origin)
+            .send("w1:p2", "Q1", "Q1", "-案Aの弱点は？", &origin)
             .unwrap();
         let view = wait_until(&chats, idle);
         assert_eq!(view["error"], Value::Null, "{view}");
         assert_eq!(view["messages"][1]["text"], "調べます。\n\n速いです。");
-        chats.send("w1:p2", "Q1", "案Bは？", &origin).unwrap();
+        chats.send("w1:p2", "Q1", "Q1", "案Bは？", &origin).unwrap();
         wait_until(&chats, |view| {
             idle(view) && view["messages"].as_array().unwrap().len() == 4
         });
@@ -1862,7 +1883,7 @@ cat > /dev/null
         let sandbox = Sandbox::new("agy-fail", "exit 1").with(Agent::Agy, agy);
         let chats = sandbox.chats();
         chats
-            .send("w1:p2", "Q1", "教えて", &origin_of(Agent::Agy))
+            .send("w1:p2", "Q1", "Q1", "教えて", &origin_of(Agent::Agy))
             .unwrap();
         let view = wait_until(&chats, idle);
         assert_eq!(view["error"], "conversation not found");

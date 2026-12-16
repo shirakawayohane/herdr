@@ -38,6 +38,7 @@ use crate::api::schema::{
     AgentPromptParams, Method, PaneProcessInfoParams, PaneSendInputParams, PaneTarget, Request,
 };
 
+mod asks;
 mod chat;
 
 const PAGE: &str = include_str!("sheet/page.html");
@@ -406,6 +407,7 @@ trait SheetApi {
     /// Sends `text` to the pane's agent as its next prompt.
     fn deliver(&mut self, pane_id: &str, text: &str) -> Result<(), String>;
     fn chats(&self) -> &chat::Chats;
+    fn asks(&self) -> &asks::Asks;
 }
 
 fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -> HttpResponse {
@@ -431,7 +433,7 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
             body: PAGE.as_bytes().to_vec(),
         },
         ("GET", Some("data")) => match api.pane(pane_id) {
-            Ok(Some(pane)) => HttpResponse::json(200, &sheet_data(pane_id, &pane, api.chats())),
+            Ok(Some(pane)) => HttpResponse::json(200, &sheet_data(pane_id, &pane, api)),
             Ok(None) => HttpResponse::error(404, "pane not found"),
             Err(err) => HttpResponse::error(503, &err),
         },
@@ -449,26 +451,44 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
     }
 }
 
-/// The part of a pane the page shows.
-fn ask_texts(pane: &Value) -> Vec<&str> {
-    pane.pointer("/board/asks")
+/// The pane's questions, each with the key that follows it across the
+/// agent's edits of its board (`asks`).
+fn track(pane_id: &str, pane: &Value, api: &dyn SheetApi) -> asks::Tracked {
+    let board = pane
+        .pointer("/board/asks")
         .and_then(Value::as_array)
-        .map(|asks| {
-            asks.iter()
-                .filter_map(|ask| ask.get("text").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let tracked = api.asks().track(pane_id, board, asks::now());
+    // A question gone from the board for good takes its chat with it.
+    api.chats().keep_only(pane_id, &tracked.keys());
+    tracked
 }
 
-fn sheet_data(pane_id: &str, pane: &Value, chats: &chat::Chats) -> Value {
+fn with_keys(asks: &[(String, Value)]) -> Vec<Value> {
+    asks.iter()
+        .map(|(key, ask)| {
+            let mut ask = ask.clone();
+            if let Some(fields) = ask.as_object_mut() {
+                fields.insert("key".into(), Value::String(key.clone()));
+            }
+            ask
+        })
+        .collect()
+}
+
+/// The part of a pane the page shows.
+fn sheet_data(pane_id: &str, pane: &Value, api: &dyn SheetApi) -> Value {
     let field = |name: &str| pane.get(name).cloned().unwrap_or(Value::Null);
-    // A question that left the board takes its chat with it.
-    chats.keep_only(pane_id, &ask_texts(pane));
+    let tracked = track(pane_id, pane, api);
+    let mut board = pane.get("board").cloned().unwrap_or_else(|| json!({}));
+    if let Some(fields) = board.as_object_mut() {
+        fields.insert("asks".into(), Value::Array(with_keys(&tracked.on_board)));
+    }
     json!({
         "chat": {
             "available": chat::Origin::of(pane).is_some(),
-            "asks": chats.asks_with_chats(pane_id),
+            "asks": api.chats().asks_with_chats(pane_id),
         },
         "pane": {
             "pane_id": field("pane_id"),
@@ -477,7 +497,9 @@ fn sheet_data(pane_id: &str, pane: &Value, chats: &chat::Chats) -> Value {
             "agent": pane.get("display_agent").or_else(|| pane.get("agent")).cloned().unwrap_or(Value::Null),
             "cwd": field("cwd"),
         },
-        "board": pane.get("board").cloned().unwrap_or_else(|| json!({})),
+        "board": board,
+        // Questions the agent took off its board, still answerable.
+        "left": with_keys(&tracked.left),
     })
 }
 
@@ -500,14 +522,20 @@ fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpRe
         Ok(None) => return HttpResponse::error(404, "pane not found"),
         Err(err) => return HttpResponse::error(503, &err),
     };
-    let named = pane
+    let on_board = pane
         .pointer("/board/asks")
         .and_then(Value::as_array)
-        .is_some_and(|asks| {
+        .map(|asks| {
             asks.iter()
                 .filter_map(|ask| ask.get("detail").and_then(Value::as_str))
-                .any(|detail| crate::board::image_targets(detail).contains(&path.as_str()))
-        });
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let named = on_board
+        .iter()
+        .chain(&api.asks().left_details(pane_id))
+        .any(|detail| crate::board::image_targets(detail).contains(&path.as_str()));
     if !named {
         return HttpResponse::error(404, "not an image of this sheet");
     }
@@ -555,6 +583,9 @@ struct AnswerBody {
 
 #[derive(Debug, Deserialize)]
 struct Answer {
+    /// The question's key; pages from before keys send only its text.
+    #[serde(default)]
+    key: Option<String>,
     question: String,
     answer: String,
 }
@@ -580,7 +611,9 @@ fn answer(
         Ok(()) => {
             // An answered question needs no more talking over.
             for answer in &body.answers {
-                api.chats().close(pane_id, &answer.question);
+                let key = answer.key.as_deref().unwrap_or(&answer.question);
+                api.chats().close(pane_id, key);
+                api.asks().answered(pane_id, key);
             }
             HttpResponse::json(200, &json!({ "ok": true }))
         }
@@ -610,6 +643,7 @@ fn same_origin_json(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), Ht
 
 #[derive(Debug, Deserialize)]
 struct TalkBody {
+    /// The question's key (its text, from pages that predate keys).
     ask: String,
     #[serde(default)]
     text: String,
@@ -637,16 +671,20 @@ fn talk(
                 Ok(None) => return HttpResponse::error(404, "このペインはもうありません。"),
                 Err(err) => return HttpResponse::error(503, &err),
             };
-            if !ask_texts(&pane).contains(&body.ask.as_str()) {
+            let tracked = track(pane_id, &pane, api);
+            let Some(question) = tracked.question(&body.ask) else {
                 return HttpResponse::error(409, "この質問はもうボードにありません。");
-            }
+            };
             let Some(origin) = chat::Origin::of(&pane) else {
                 return HttpResponse::error(
                     409,
                     "このペインのエージェントとは相談できません（Herdr が会話を把握している Claude Code・Codex・agy だけが対象です）。",
                 );
             };
-            if let Err(err) = api.chats().send(pane_id, &body.ask, &body.text, &origin) {
+            if let Err(err) = api
+                .chats()
+                .send(pane_id, &body.ask, question, &body.text, &origin)
+            {
                 return HttpResponse::error(409, &err);
             }
         }
@@ -746,6 +784,10 @@ fn error_code(response: &Value) -> Option<&str> {
 impl SheetApi for HerdrApi {
     fn chats(&self) -> &chat::Chats {
         chat::global()
+    }
+
+    fn asks(&self) -> &asks::Asks {
+        asks::global()
     }
 
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String> {
@@ -854,6 +896,7 @@ mod tests {
         delivered: Vec<(String, String)>,
         refuse: Option<String>,
         chats: chat::Chats,
+        asks: asks::Asks,
     }
 
     impl Default for FakeApi {
@@ -875,6 +918,7 @@ mod tests {
                         agy_home: nowhere.join("agy-home"),
                     },
                 ),
+                asks: asks::Asks::open(None),
             }
         }
     }
@@ -882,6 +926,10 @@ mod tests {
     impl SheetApi for FakeApi {
         fn chats(&self) -> &chat::Chats {
             &self.chats
+        }
+
+        fn asks(&self) -> &asks::Asks {
+            &self.asks
         }
 
         fn pane(&mut self, _: &str) -> Result<Option<Value>, String> {
@@ -1095,6 +1143,53 @@ mod tests {
         assert_eq!(view.status, 200);
         assert_eq!(body(&view)["messages"], json!([]));
         assert_eq!(body(&view)["running"], false);
+    }
+
+    #[test]
+    fn questions_keep_their_key_when_reworded_and_stay_answerable_off_the_board() {
+        let board = |asks: Value| json!({"pane_id": "w1:p2", "board": {"asks": asks}});
+        let mut api = FakeApi {
+            pane: Some(board(
+                json!([{"kind": "decide", "text": "認証方式はどれにしますか"}]),
+            )),
+            ..FakeApi::default()
+        };
+        let data =
+            |api: &mut FakeApi| body(&respond(&get(&format!("{SHEET}/data")), &endpoint(), api));
+        assert_eq!(
+            data(&mut api)["board"]["asks"][0]["key"],
+            "認証方式はどれにしますか"
+        );
+
+        api.pane = Some(board(
+            json!([{"kind": "decide", "text": "API の認証方式はどれにしますか"}]),
+        ));
+        let reworded = data(&mut api);
+        assert_eq!(
+            reworded["board"]["asks"][0]["key"],
+            "認証方式はどれにしますか"
+        );
+        assert_eq!(
+            reworded["board"]["asks"][0]["text"],
+            "API の認証方式はどれにしますか"
+        );
+
+        // The agent takes it off while it works: still listed, by its key.
+        api.pane = Some(board(json!([])));
+        let cleared = data(&mut api);
+        assert_eq!(cleared["board"]["asks"], json!([]));
+        assert_eq!(cleared["left"][0]["key"], "認証方式はどれにしますか");
+
+        let answer = post(
+            &format!("{SHEET}/answer"),
+            json!({"answers": [{
+                "key": "認証方式はどれにしますか",
+                "question": "API の認証方式はどれにしますか",
+                "answer": "OAuth",
+            }]}),
+        );
+        assert_eq!(respond(&answer, &endpoint(), &mut api).status, 200);
+        assert_eq!(data(&mut api)["left"], json!([]));
     }
 
     #[test]

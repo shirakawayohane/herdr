@@ -30,6 +30,11 @@ header .where b { color: var(--ink); font-weight: 600; }
 .notice { margin: 20px 0; padding: 14px 16px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; margin: 18px 0; }
 .card.sent { border-color: var(--ok); }
+.card.left { border-style: dashed; }
+.flag { margin: 10px 0 0; padding: 7px 11px; border-radius: 8px; font-size: 13px; color: var(--do); background: var(--do-bg); overflow-wrap: anywhere; }
+.flag[hidden], .options[hidden], .leftbox { display: none; }
+.card.left .leftbox { display: block; }
+.card.sent .flag { display: none; }
 .head { display: flex; gap: 10px; align-items: baseline; }
 .chip { flex: none; font-size: 12px; font-weight: 700; padding: 1px 9px; border-radius: 999px; }
 .chip.decide { color: var(--decide); background: var(--decide-bg); }
@@ -296,14 +301,18 @@ function composeMessage(answers, note) {
 const base = location.pathname.replace(/\/+$/, '');
 const paneId = decodeURIComponent(base.split('/').pop());
 const storeKey = 'herdr-sheet:' + paneId;
+const noteKey = storeKey + ':note';
 const $ = (id) => document.getElementById(id);
 let drafts = {};
 try { drafts = JSON.parse(localStorage.getItem(storeKey) || '{}') || {}; } catch (_) { drafts = {}; }
 const save = () => { try { localStorage.setItem(storeKey, JSON.stringify(drafts)); } catch (_) { /* private mode */ } };
 const draft = (key) => (drafts[key] = drafts[key] || { option: '', text: '' });
+const written = (state) => Boolean(state && !state.sent && (state.option || String(state.text || '').trim()));
 
+// Each question has a key that follows it when the agent rewords it (the
+// text it first had). Cards are made once per key and updated in place, so
+// an update of the board never touches what is being typed.
 let asks = [];
-let shown = '';
 const cards = new Map();
 let busy = false;
 
@@ -312,52 +321,118 @@ function grow(area) {
   area.style.height = Math.max(64, area.scrollHeight + 2) + 'px';
 }
 
+// What the question looked like when the user last worked on its answer.
+function markSeen(key) {
+  const entry = cards.get(key);
+  if (!entry) return;
+  draft(key).seen = { text: entry.ask.text, detail: entry.ask.detail || '' };
+  paintChanged(entry.el, key);
+}
+
 function card(ask) {
-  const key = ask.text;
-  const state = draft(key);
+  const key = ask.key;
   const el = document.createElement('article');
   el.className = 'card';
-  const isDo = ask.kind === 'do';
-  const options = ask.options && ask.options.length ? ask.options : (isDo ? ['やりました'] : []);
   el.innerHTML =
-    '<div class="head"><span class="chip ' + (isDo ? 'do' : 'decide') + '">' + (isDo ? 'お願い' : '判断') + '</span><h2></h2>' +
+    '<div class="head"><span class="chip"></span><h2></h2>' +
     '<button class="talk" type="button" hidden title="答える前に、この質問について聞く（元の会話には残りません）">' +
     '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M4.5 3.5h11a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-4 3v-3h-.5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z"/>' +
     '<path d="M8.2 7.4a1.9 1.9 0 1 1 2.6 1.8c-.5.3-.8.6-.8 1.2"/><path d="M10 12.4v.1"/></svg>相談</button></div>' +
-    (ask.detail ? '<div class="detail">' + md(ask.detail) + '</div>'
-      : '<div class="detail none">詳しい説明は書かれていません。足りなければ、下に「説明がほしい」と書いて送ってください。</div>') +
+    '<div class="flag leftbox">エージェントがこの質問をボードから外しました。書きかけは残してあり、このまま送ることもできます。' +
+    ' <button class="link drop" type="button">書きかけを捨てる</button></div>' +
+    '<div class="flag changed"><span></span> <button class="link seen" type="button">確認した</button></div>' +
+    '<div class="detail"></div>' +
     '<div class="answer"><div class="options"></div><textarea></textarea></div>' +
-    '<div class="sentbox"><div class="label"></div><pre></pre><button class="link" type="button">書き直す</button></div>';
+    '<div class="sentbox"><div class="label"></div><pre></pre><button class="link resend" type="button">書き直す</button></div>';
+  el.querySelector('.talk').addEventListener('click', () => (chatAsk === key ? hideChat() : openChat(key)));
+  const area = el.querySelector('textarea');
+  area.value = draft(key).text || '';
+  area.addEventListener('input', () => { draft(key).text = area.value; markSeen(key); save(); grow(area); refresh(); });
+  el.querySelector('.seen').addEventListener('click', () => { markSeen(key); save(); });
+  el.querySelector('.drop').addEventListener('click', () => {
+    if (!confirm('この質問の書きかけを捨てますか？')) return;
+    delete drafts[key];
+    save();
+    if ((chatInfo.asks || []).includes(key)) chatCall('chat-close', { ask: key }).catch(() => {}).finally(load);
+    if (chatAsk === key) hideChat();
+    paintCards();
+  });
+  el.querySelector('.resend').addEventListener('click', () => { delete draft(key).sent; save(); paintSent(el, key); refresh(); area.focus(); });
+  const entry = { el, ask, sig: '' };
+  cards.set(key, entry);
+  fill(entry, ask);
+  requestAnimationFrame(() => grow(area));
+  return entry;
+}
+
+// Updates everything on a card but what the user is typing.
+function fill(entry, ask) {
+  const sig = JSON.stringify(ask);
+  entry.ask = ask;
+  if (entry.sig === sig) return;
+  entry.sig = sig;
+  const { el } = entry;
+  const key = ask.key;
+  const state = draft(key);
+  if (!state.seen) state.seen = { text: ask.text, detail: ask.detail || '' };
+  const isDo = ask.kind === 'do';
+  const chip = el.querySelector('.chip');
+  chip.className = 'chip ' + (isDo ? 'do' : 'decide');
+  chip.textContent = isDo ? 'お願い' : '判断';
   el.querySelector('h2').textContent = ask.text;
-  el.querySelector('.talk').addEventListener('click', () => (chatAsk === ask.text ? hideChat() : openChat(ask.text)));
+  const detail = el.querySelector('.detail');
+  detail.className = 'detail' + (ask.detail ? '' : ' none');
+  detail.innerHTML = ask.detail ? md(ask.detail)
+    : '詳しい説明は書かれていません。足りなければ、下に「説明がほしい」と書いて送ってください。';
+  const options = ask.options && ask.options.length ? ask.options : (isDo ? ['やりました'] : []);
   const area = el.querySelector('textarea');
   area.placeholder = isDo ? '結果やメモ（任意）' : (options.length ? '補足や条件があれば書く' : '回答を書く');
-  area.value = state.text || '';
-  area.addEventListener('input', () => { state.text = area.value; save(); grow(area); refresh(); });
   const box = el.querySelector('.options');
-  if (!options.length) box.remove();
-  if (state.option && !options.includes(state.option)) state.option = '';
-  for (const option of options) {
+  box.hidden = !options.length;
+  if (state.option && !options.includes(state.option)) {
+    // The agent changed the options: keep the choice as text, not lost.
+    if (!String(state.text || '').includes(state.option)) {
+      state.text = [state.option, state.text].filter(Boolean).join('\n');
+      if (document.activeElement !== area) { area.value = state.text; grow(area); }
+    }
+    state.option = '';
+  }
+  box.replaceChildren(...options.map((option) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = option;
     button.setAttribute('aria-pressed', String(state.option === option));
     button.addEventListener('click', () => {
-      state.option = state.option === option ? '' : option;
-      for (const other of box.children) other.setAttribute('aria-pressed', String(other.textContent === state.option));
+      const current = draft(key);
+      current.option = current.option === option ? '' : option;
+      for (const other of box.children) other.setAttribute('aria-pressed', String(other.textContent === current.option));
+      markSeen(key);
       save();
       refresh();
     });
-    box.appendChild(button);
-  }
-  el.querySelector('.link').addEventListener('click', () => { delete state.sent; save(); paintSent(el, state); refresh(); area.focus(); });
-  paintSent(el, state);
-  requestAnimationFrame(() => grow(area));
-  return el;
+    return button;
+  }));
+  paintChanged(el, key);
+  paintSent(el, key);
 }
 
-function paintSent(el, state) {
+function paintChanged(el, key) {
+  const entry = cards.get(key);
+  const state = draft(key);
+  const seen = state.seen || {};
+  const flag = el.querySelector('.changed');
+  let note = '';
+  if (entry && written(state)) {
+    if (seen.text !== entry.ask.text) note = '質問の文言が変わりました（前:「' + seen.text + '」）。書きかけはそのまま残しています。';
+    else if (seen.detail !== (entry.ask.detail || '')) note = 'エージェントが説明を書き換えました。書きかけはそのまま残しています。';
+  }
+  flag.querySelector('span').textContent = note;
+  flag.hidden = !note;
+}
+
+function paintSent(el, key) {
+  const state = draft(key);
   el.classList.toggle('sent', Boolean(state.sent));
   if (state.sent) {
     el.querySelector('.sentbox .label').textContent = '送信済み ' + state.sent.at + '（エージェントが受け取ると、この質問は消えます）';
@@ -365,11 +440,57 @@ function paintSent(el, state) {
   }
 }
 
+let boardAsks = [];
+let leftAsks = [];
+
+// The board's questions, then those the agent took off it that still have
+// a draft or a chat.
+function paintCards() {
+  const withChat = new Set(chatInfo.asks || []);
+  const kept = leftAsks.filter((ask) => written(drafts[ask.key]) || withChat.has(ask.key));
+  asks = boardAsks.map((ask) => Object.assign({}, ask, { left: false }))
+    .concat(kept.map((ask) => Object.assign({}, ask, { left: true })));
+  const known = new Set(boardAsks.concat(leftAsks).map((ask) => ask.key));
+  for (const key of Object.keys(drafts)) if (!known.has(key)) delete drafts[key];
+  save();
+  const shownKeys = new Set(asks.map((ask) => ask.key));
+  for (const key of [...cards.keys()]) if (!shownKeys.has(key)) cards.delete(key);
+  const nodes = asks.map((ask) => {
+    const entry = cards.get(ask.key) || card(ask);
+    fill(entry, ask);
+    entry.el.classList.toggle('left', ask.left);
+    return entry.el;
+  });
+
+  // Move as little as possible: a moved textarea loses focus and the input
+  // method's composition.
+  const main = $('asks');
+  const active = document.activeElement;
+  const typing = active && active.tagName === 'TEXTAREA' && main.contains(active)
+    ? [active, active.selectionStart, active.selectionEnd] : null;
+  const wanted = new Set(nodes);
+  for (const child of [...main.children]) if (!wanted.has(child)) child.remove();
+  nodes.forEach((node, at) => { if (main.children[at] !== node) main.insertBefore(node, main.children[at] || null); });
+  if (typing && document.activeElement !== typing[0] && document.contains(typing[0])) {
+    typing[0].focus();
+    typing[0].setSelectionRange(typing[1], typing[2]);
+  }
+  paintTalk();
+  if (chatAsk !== null) {
+    if (!shownKeys.has(chatAsk)) hideChat();
+    else $('chatTitle').textContent = cards.get(chatAsk).ask.text;
+  }
+  $('noteCard').hidden = !asks.length;
+  $('notice').hidden = asks.length > 0;
+  if (!asks.length) $('notice').textContent = 'いま答えてほしいことはありません。このページは開いたままで構いません。新しい質問が来るとここに出ます。';
+  refresh();
+}
+
 function pending() {
   return asks
-    .map((ask) => ({ question: ask.text, state: draft(ask.text) }))
+    .map((ask) => ({ key: ask.key, question: ask.text, state: draft(ask.key) }))
     .filter((a) => !a.state.sent)
-    .map((a) => ({ question: a.question, answer: composeAnswer(a.state.option, a.state.text) }))
+    .map((a) => ({ key: a.key, question: a.question, answer: composeAnswer(a.state.option, a.state.text) }))
     .filter((a) => a.answer);
 }
 
@@ -386,6 +507,7 @@ function setMsg(text, kind) {
   $('msg').className = 'msg' + (kind ? ' ' + kind : '');
 }
 
+let extraShown = '';
 function render(data) {
   const pane = data.pane || {};
   const name = pane.label || pane.title || pane.pane_id || paneId;
@@ -393,38 +515,16 @@ function render(data) {
   $('where').innerHTML = '<b>' + esc(name) + '</b>' +
     [pane.agent, pane.cwd].filter(Boolean).map((part) => ' · ' + esc(part)).join('');
   const board = data.board || {};
-  const signature = JSON.stringify(board);
   chatInfo = data.chat || {};
-  if (signature === shown) { paintTalk(); return; }
-  shown = signature;
-  asks = board.asks || [];
-
-  const keys = new Set(asks.map((ask) => ask.text));
-  for (const key of Object.keys(drafts)) if (!keys.has(key)) delete drafts[key];
-  save();
-  const nodes = asks.map((ask) => {
-    const sig = JSON.stringify(ask);
-    const old = cards.get(ask.text);
-    if (old && old.sig === sig) return old.el;
-    const el = card(ask);
-    cards.set(ask.text, { sig, el });
-    return el;
-  });
-  for (const key of [...cards.keys()]) if (!keys.has(key)) cards.delete(key);
-  const main = $('asks');
-  const same = main.children.length === nodes.length && nodes.every((node, at) => main.children[at] === node);
-  if (!same) main.replaceChildren(...nodes);
-  paintTalk();
-  if (chatAsk !== null && !keys.has(chatAsk)) hideChat();
-
-  $('noteCard').hidden = !asks.length;
-  $('notice').hidden = asks.length > 0;
-  if (!asks.length) $('notice').textContent = 'いま答えてほしいことはありません。このページは開いたままで構いません。新しい質問が来るとここに出ます。';
+  const keyed = (ask) => Object.assign({}, ask, { key: ask.key || ask.text });
+  boardAsks = (board.asks || []).map(keyed);
+  leftAsks = (data.left || []).map(keyed);
+  paintCards();
 
   const links = board.links || [];
   const todos = board.todos || [];
   const done = todos.filter((todo) => todo.state === 'done').length;
-  $('extra').innerHTML =
+  const extra =
     (links.length ? '<h3>リンク</h3><ul>' + links.map((link) =>
       '<li>' + (/^(https?|file|vscode|codex|cursor|zed):\/\//i.test(link.url)
         ? '<a href="' + esc(link.url) + '"' + A + '>' + esc(link.label) + '</a>'
@@ -432,7 +532,7 @@ function render(data) {
     (todos.length ? '<h3>To-Do ' + done + '/' + todos.length + '</h3><ul>' + todos.map((todo) =>
       '<li class="' + esc(todo.state) + '"><span class="mark">' +
       (todo.state === 'done' ? '✓' : todo.state === 'in_progress' ? '▶' : '○') + '</span>' + esc(todo.text) + '</li>').join('') + '</ul>' : '');
-  refresh();
+  if (extra !== extraShown) { extraShown = extra; $('extra').innerHTML = extra; }
 }
 
 async function load() {
@@ -472,14 +572,15 @@ async function send() {
     if (!response.ok) throw new Error(result.error || '送信できませんでした (' + response.status + ')');
     const at = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     for (const answer of answers) {
-      const state = draft(answer.question);
-      state.sent = { at, answer: answer.answer };
-      const entry = cards.get(answer.question);
-      if (entry) paintSent(entry.el, state);
+      draft(answer.key).sent = { at, answer: answer.answer };
+      const entry = cards.get(answer.key);
+      if (entry) paintSent(entry.el, answer.key);
     }
     $('note').value = '';
+    saveNote();
     save();
-    if (answers.some((answer) => answer.question === chatAsk)) hideChat();
+    if (answers.some((answer) => answer.key === chatAsk)) hideChat();
+    paintCards();
     setMsg('エージェントに送りました。', 'ok');
   } catch (err) {
     setMsg(err.message + '　「コピー」でペインに貼り付けることもできます。', 'err');
@@ -499,7 +600,10 @@ $('copy').addEventListener('click', async () => {
     setMsg('コピーできませんでした。', 'err');
   }
 });
-$('note').addEventListener('input', () => { refresh(); grow($('note')); });
+// The note is kept like the answers, so a reload does not lose it.
+const saveNote = () => { try { localStorage.setItem(noteKey, $('note').value); } catch (_) { /* private mode */ } };
+try { $('note').value = localStorage.getItem(noteKey) || ''; } catch (_) { /* private mode */ }
+$('note').addEventListener('input', () => { saveNote(); refresh(); grow($('note')); });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && chatAsk !== null) { hideChat(); return; }
   if (event.target === $('chatText')) return;
@@ -582,11 +686,11 @@ async function pollChat() {
   if (running) chatTimer = setTimeout(pollChat, 700);
 }
 
-function openChat(ask) {
-  chatAsk = ask;
+function openChat(key) {
+  chatAsk = key;
   chatShown = '';
   chatProblem = '';
-  $('chatTitle').textContent = ask;
+  $('chatTitle').textContent = cards.has(key) ? cards.get(key).ask.text : key;
   $('chatLog').innerHTML = '';
   $('chat').hidden = false;
   document.body.classList.add('chatting');
