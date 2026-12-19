@@ -55,7 +55,12 @@ for them: in their language, short enough to scan, about the work or the result 
 you, and never naming the user in the third person (write \"Check the sidebar layout\", not \
 \"Have the user check the layout\").\n\
 - asks: everything you are waiting on the user for. kind decide = a decision or answer only they \
-can give; kind do = something only they can do (sign in, review, run a command). Add them in the \
+can give; kind do = something only they can do (sign in, review, run a command). An ask is \
+only for something you need back from them; a notice is never one. News, something you or \
+someone else did, or \"tell me if this is a problem\" (\"〜を入れ直しました。困る場合だけ知らせ\
+てください\") goes in your reply, not on the board. If their answer would change what you do, \
+ask that instead, as a question with what each answer leads to (\"Q11 消えた検証データを作り直す\
+か、このまま進めるか？\"). Add them in the \
 same turn your reply asks, numbered like your reply (\"Q1 ...\"), and remove each one once the \
 user has answered or done it. text is the one-line question the board shows. Decide for each \
 ask whether that line is enough. A simple question the user can answer at a glance, with \
@@ -343,6 +348,7 @@ fn update_board(arguments: Value, pane_id: Option<&str>, panes: &mut dyn PaneSta
             .any(|ask| ask.kind != AskKind::Do && !ask.detail.trim().is_empty())
     });
     let bare = params.asks.as_deref().map(asks_without_detail);
+    let notices = params.asks.as_deref().map(notice_like_asks);
     if let Err(err) = panes.set_board(params) {
         return tool_result(&format!("herdr did not accept the board: {err}"), true);
     }
@@ -366,6 +372,7 @@ fn update_board(arguments: Value, pane_id: Option<&str>, panes: &mut dyn PaneSta
             ),
         }
     }
+    lines.extend(notices.as_deref().and_then(notice_hint));
     lines.extend(bare.as_deref().and_then(missing_detail_hint));
     tool_result(&lines.join("\n"), false)
 }
@@ -420,6 +427,46 @@ fn asks_without_detail(asks: &[crate::board::BoardAsk]) -> Vec<String> {
         .filter(|ask| ask.detail.trim().is_empty())
         .map(|ask| ask.text.trim().to_string())
         .collect()
+}
+
+/// fork: words of a notice with an optional reply ("困る場合だけ知らせて"),
+/// which agents put on the board as if it were a question.
+const NOTICE_WORDS: &[&str] = &[
+    "場合だけ",
+    "場合のみ",
+    "場合は知らせ",
+    "場合はお知らせ",
+    "場合は教え",
+    "あれば知らせ",
+    "あればお知らせ",
+    "参考まで",
+    "ご参考",
+    "念のため共有",
+    "fyi",
+    "let me know if",
+    "just so you know",
+];
+
+fn notice_like_asks(asks: &[crate::board::BoardAsk]) -> Vec<String> {
+    asks.iter()
+        .filter(|ask| {
+            let text = ask.text.to_lowercase();
+            NOTICE_WORDS.iter().any(|word| text.contains(word))
+        })
+        .map(|ask| ask.text.trim().to_string())
+        .collect()
+}
+
+fn notice_hint(notices: &[String]) -> Option<String> {
+    (!notices.is_empty()).then(|| {
+        format!(
+            "These asks read like notices, not questions: {}. If the user has nothing to decide \
+             or do, take them off the board and say it in your reply. If their answer would \
+             change what you do, rewrite each as a question that says what you will do with \
+             each answer.",
+            notices.join(" / ")
+        )
+    })
 }
 
 fn missing_detail_hint(bare: &[String]) -> Option<String> {
@@ -1044,6 +1091,24 @@ mod tests {
         assert_eq!(params.asks.as_ref().map(Vec::len), Some(1));
         assert!(params.todos.is_none());
         assert_eq!(params.links.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn update_board_flags_asks_that_read_like_notices() {
+        let mut panes = FakePanes::default();
+        let result = call(
+            &mut panes,
+            Some("w1:p2"),
+            UPDATE_BOARD_TOOL,
+            json!({"asks": [
+                {"kind": "do", "text": "Q11 stg アプリを入れ直した。困る場合だけ知らせてください"},
+                {"kind": "decide", "text": "Q12 削除してよいか"},
+            ]}),
+        );
+        let reply = text(&result);
+        assert!(reply.contains("read like notices"), "{reply}");
+        assert!(reply.contains("Q11"), "{reply}");
+        assert!(!reply.contains("notices, not questions: Q11 stg アプリを入れ直した。困る場合だけ知らせてください / Q12"), "{reply}");
     }
 
     #[test]

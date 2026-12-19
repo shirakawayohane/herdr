@@ -439,13 +439,17 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
         },
         ("GET", Some("file")) => image(request, pane_id, api),
         ("POST", Some("answer")) => answer(request, endpoint, pane_id, api),
-        ("POST", Some(action @ ("chat" | "chat-send" | "chat-stop" | "chat-close"))) => {
-            talk(request, endpoint, pane_id, action, api)
-        }
+        (
+            "POST",
+            Some(action @ ("chat" | "chat-send" | "chat-conclude" | "chat-stop" | "chat-close")),
+        ) => talk(request, endpoint, pane_id, action, api),
         (
             _,
             None
-            | Some("data" | "answer" | "file" | "chat" | "chat-send" | "chat-stop" | "chat-close"),
+            | Some(
+                "data" | "answer" | "file" | "chat" | "chat-send" | "chat-conclude" | "chat-stop"
+                | "chat-close",
+            ),
         ) => HttpResponse::error(405, "method not allowed"),
         _ => HttpResponse::error(404, "not found"),
     }
@@ -649,8 +653,9 @@ struct TalkBody {
     text: String,
 }
 
-/// The chat about one question (`chat`): read it, add to it, stop the reply
-/// being written, or discard it.
+/// The chat about one question (`chat`): read it, add to it, have it summed
+/// up as the answer (`chat-conclude`), stop the reply being written, or
+/// discard it.
 fn talk(
     request: &HttpRequest,
     endpoint: &Endpoint,
@@ -665,7 +670,7 @@ fn talk(
         return HttpResponse::error(400, "形式が正しくありません。");
     };
     match action {
-        "chat-send" => {
+        "chat-send" | "chat-conclude" => {
             let pane = match api.pane(pane_id) {
                 Ok(Some(pane)) => pane,
                 Ok(None) => return HttpResponse::error(404, "このペインはもうありません。"),
@@ -681,10 +686,13 @@ fn talk(
                     "このペインのエージェントとは相談できません（Herdr が会話を把握している Claude Code・Codex・agy だけが対象です）。",
                 );
             };
-            if let Err(err) = api
-                .chats()
-                .send(pane_id, &body.ask, question, &body.text, &origin)
-            {
+            let started = if action == "chat-conclude" {
+                api.chats().conclude(pane_id, &body.ask, question, &origin)
+            } else {
+                api.chats()
+                    .send(pane_id, &body.ask, question, &body.text, &origin)
+            };
+            if let Err(err) = started {
                 return HttpResponse::error(409, &err);
             }
         }
