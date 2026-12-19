@@ -132,15 +132,13 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
 .chat-in .btn { height: 44px; }
 .chat-note { display: flex; gap: 12px; justify-content: space-between; align-items: baseline; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .chat-note .link { flex: none; font-size: 12px; color: var(--muted); }
-.chat-sys { align-self: center; font-size: 12px; color: var(--muted); }
 .conclusion { border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px; background: var(--soft); }
 .conclusion .label { font-size: 12px; font-weight: 700; color: var(--accent); letter-spacing: .04em; }
 .conclusion pre { margin: 6px 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .conclusion .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .conclusion .btn { padding: 6px 12px; font-size: 13px; }
-.chat-actions { display: flex; justify-content: flex-end; margin-bottom: 8px; }
-.chat-actions[hidden] { display: none; }
-.chat-actions .btn { padding: 5px 12px; font-size: 13px; }
+.conclusion.old { border-color: var(--line); background: none; }
+.conclusion.old .label { color: var(--muted); }
 @media (min-width: 1280px) { body.chatting .wrap { margin-right: calc(440px + max(24px, (100vw - 440px - 780px) / 2)); } body.chatting .bar { right: 440px; } }
 </style>
 </head>
@@ -172,9 +170,6 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
   </div>
   <div class="chat-log" id="chatLog"></div>
   <div class="chat-foot">
-    <div class="chat-actions" id="chatActions" hidden>
-      <button class="btn" id="chatConclude" type="button" title="ここまでの相談から、元の会話へ送る回答文を書いてもらう">結論を回答にする</button>
-    </div>
     <div class="chat-in">
       <textarea id="chatText" rows="1" placeholder="聞きたいことを書く（Enter で送信）"></textarea>
       <button class="btn primary" id="chatSend" type="button">送信</button>
@@ -670,23 +665,28 @@ function paintChat(view, problem) {
       'この質問を書いたエージェントが、それまでの会話の内容を踏まえて答えます。ファイルを読んで調べることはできますが、変更はしません。' +
       '長い会話ほど、最初の返事に時間がかかります。</div>';
   }
+  const latest = messages.map((message) => message.role !== 'user' && Boolean(splitProposal(message.text).proposal)).lastIndexOf(true);
   messages.forEach((message, at) => {
     if (message.role === 'user') {
-      html += message.conclusion
-        ? '<div class="chat-sys">相談の結論を回答にまとめてもらいました</div>'
-        : '<div class="msg-user">' + esc(message.text) + '</div>';
-    } else if (message.conclusion) {
-      // Shown as plain text: exactly what would be sent.
-      html += '<div class="conclusion"><div class="label">回答案（この質問への回答として送れます）</div>' +
-        '<pre>' + esc(message.text) + '</pre><div class="row">' +
-        '<button class="btn primary" type="button" data-conclusion="' + at + '" data-send="1">この内容で回答を送信</button>' +
-        '<button class="btn" type="button" data-conclusion="' + at + '">回答欄に入れて直す</button></div></div>';
-    } else {
-      html += '<div class="detail msg-agent">' + md(message.text) + '</div>';
+      html += '<div class="msg-user">' + esc(message.text) + '</div>';
+      return;
     }
+    const part = splitProposal(message.text);
+    if (part.before) html += '<div class="detail msg-agent">' + md(part.before) + '</div>';
+    if (part.proposal) {
+      // Shown as plain text: exactly what would be sent.
+      html += '<div class="conclusion' + (at === latest ? '' : ' old') + '"><div class="label">' +
+        (at === latest ? '回答案（この質問への回答として送れます）' : '前の回答案') + '</div>' +
+        '<pre>' + esc(part.proposal) + '</pre><div class="row">' +
+        '<button class="btn' + (at === latest ? ' primary' : '') + '" type="button" data-conclusion="' + at + '" data-send="1">この内容で回答を送信</button>' +
+        '<button class="btn" type="button" data-conclusion="' + at + '">回答欄に入れて直す</button></div></div>';
+    }
+    if (part.after) html += '<div class="detail msg-agent">' + md(part.after) + '</div>';
   });
   if (view.running) {
-    if (view.partial) html += '<div class="detail msg-agent">' + md(view.partial) + '</div>';
+    // A proposal being written shows once it is complete.
+    const writing = String(view.partial || '').replace(/(^|\n)[ \t]*<回答案>[\s\S]*$/, '\n\n（回答案を書いています…）');
+    if (writing.trim()) html += '<div class="detail msg-agent">' + md(writing) + '</div>';
     html += '<div class="chat-wait"><i></i>' + esc(view.activity ? '調べています（' + view.activity + '）' : (view.partial ? '書いています' : '考えています')) + '</div>';
   }
   const error = problem || view.error;
@@ -695,7 +695,6 @@ function paintChat(view, problem) {
   if (pinned) log.scrollTop = log.scrollHeight;
   chatBusy = Boolean(view.running);
   chatView = view;
-  $('chatActions').hidden = chatBusy || !messages.some((message) => message.role !== 'user');
   $('chatSend').textContent = chatBusy ? '止める' : '送信';
   $('chatSend').classList.toggle('primary', !chatBusy);
   $('chatDrop').hidden = !messages.length;
@@ -768,15 +767,28 @@ function growChat() {
   area.style.height = Math.min(180, Math.max(44, area.scrollHeight + 2)) + 'px';
 }
 
-// The answer the chat came to: into the question's answer box, and sent
-// straight away when asked to.
+// A reply's proposed answer: the agent puts it between <回答案> lines once
+// the talk has settled (`chat.rs`'s `first_prompt`).
+function splitProposal(text) {
+  const found = /(^|\n)[ \t]*<回答案>[ \t]*\n([\s\S]*?)\n[ \t]*<\/回答案>[ \t]*(?=\n|$)/.exec(text);
+  if (!found) return { before: text, proposal: '', after: '' };
+  return {
+    before: text.slice(0, found.index).trim(),
+    proposal: found[2].trim(),
+    after: text.slice(found.index + found[0].length).trim(),
+  };
+}
+
+// The proposed answer: into the question's answer box, and sent straight
+// away when asked to.
 async function useConclusion(at, sendNow) {
   const key = chatAsk;
   const message = (chatView.messages || [])[at];
   const entry = cards.get(key);
-  if (!message || !entry) return;
+  const answer = message ? splitProposal(message.text).proposal : '';
+  if (!answer || !entry) return;
   const state = draft(key);
-  state.text = message.text;
+  state.text = answer;
   state.option = '';
   delete state.sent;
   markSeen(key);
@@ -784,11 +796,11 @@ async function useConclusion(at, sendNow) {
   entry.sig = '';
   fill(entry, entry.ask);
   const area = entry.el.querySelector('textarea');
-  area.value = message.text;
+  area.value = answer;
   grow(area);
   refresh();
   if (sendNow) {
-    await deliver([{ key, question: entry.ask.text, answer: message.text }], '');
+    await deliver([{ key, question: entry.ask.text, answer }], '');
     return;
   }
   hideChat();
@@ -800,7 +812,6 @@ $('chatLog').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-conclusion]');
   if (button) useConclusion(Number(button.dataset.conclusion), Boolean(button.dataset.send));
 });
-$('chatConclude').addEventListener('click', () => { if (!chatBusy) chatAct('chat-conclude'); });
 $('chatSend').addEventListener('click', chatSubmit);
 $('chatHide').addEventListener('click', hideChat);
 $('chatDrop').addEventListener('click', async () => {

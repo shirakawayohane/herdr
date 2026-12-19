@@ -187,10 +187,6 @@ fn binary(name: &str, installed: &[PathBuf]) -> PathBuf {
 struct Message {
     role: String,
     text: String,
-    /// The request to sum the chat up as the user's answer, and the answer
-    /// the copy wrote, which the sheet offers to send as it is.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    conclusion: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,8 +215,6 @@ struct Turn {
     partial: String,
     activity: String,
     stopped: bool,
-    /// The reply is the answer the chat came to (`Chats::conclude`).
-    conclusion: bool,
     child: Arc<Mutex<Option<Child>>>,
 }
 
@@ -472,52 +466,6 @@ impl Chats {
         if text.is_empty() {
             return Err("メッセージが空です。".into());
         }
-        self.begin(pane_id, ask, question, text, None, origin)
-    }
-
-    /// Has the copy write, from what was said, the answer the user sends to
-    /// the session: the session never saw the chat, so the answer has to
-    /// carry what was decided in it.
-    pub(super) fn conclude(
-        &self,
-        pane_id: &str,
-        ask: &str,
-        question: &str,
-        origin: &Origin,
-    ) -> Result<(), String> {
-        let talked = self
-            .state()
-            .chats
-            .iter()
-            .any(|chat| chat.pane_id == pane_id && chat.ask == ask && chat.fork.is_some());
-        if !talked {
-            return Err(
-                "まだ相談していません。先に聞きたいことを送ってから、結論を回答にしてください。"
-                    .into(),
-            );
-        }
-        self.begin(
-            pane_id,
-            ask,
-            question,
-            CONCLUSION_REQUEST.to_string(),
-            Some(conclusion_prompt(question)),
-            origin,
-        )
-    }
-
-    /// Adds `text` as the user's message and starts the reply, to `prompt`
-    /// when the copy is to be told something else than what the chat shows.
-    fn begin(
-        &self,
-        pane_id: &str,
-        ask: &str,
-        question: &str,
-        text: String,
-        prompt: Option<String>,
-        origin: &Origin,
-    ) -> Result<(), String> {
-        let conclusion = prompt.is_some();
         let mut state = self.state();
         let turn_id = state.next_turn;
         state.next_turn += 1;
@@ -555,10 +503,9 @@ impl Chats {
             agent: chat.agent,
             origin: chat.origin.clone(),
             fork: chat.fork.clone(),
-            prompt: match (prompt, &chat.fork) {
-                (Some(prompt), _) => prompt,
-                (None, Some(_)) => text.clone(),
-                (None, None) => first_prompt(question, &text),
+            prompt: match chat.fork {
+                Some(_) => text.clone(),
+                None => first_prompt(question, &text),
             },
             cwd: self.session_cwd(chat.agent, &chat.origin, &origin.pane_cwd),
             child: Arc::new(Mutex::new(None)),
@@ -568,7 +515,6 @@ impl Chats {
         chat.messages.push(Message {
             role: "user".into(),
             text,
-            conclusion,
         });
         chat.error = None;
         chat.turn = Some(Turn {
@@ -576,7 +522,6 @@ impl Chats {
             partial: String::new(),
             activity: String::new(),
             stopped: false,
-            conclusion,
             child: job.child.clone(),
         });
         self.save(&state);
@@ -697,7 +642,6 @@ impl Chats {
                 chat.messages.push(Message {
                     role: "assistant".into(),
                     text,
-                    conclusion: false,
                 });
             }
             Ok(result) => chat.messages.push(Message {
@@ -706,14 +650,12 @@ impl Chats {
                     "" => result.trim().to_string(),
                     written => written.to_string(),
                 },
-                conclusion: turn.conclusion,
             }),
             Err(err) => {
                 if !written.is_empty() {
                     chat.messages.push(Message {
                         role: "assistant".into(),
                         text: written.to_string(),
-                        conclusion: false,
                     });
                 }
                 chat.error = Some(err.chars().take(MAX_ERROR_CHARS).collect());
@@ -889,22 +831,10 @@ fn kill(child: &Mutex<Option<Child>>) {
 
 /// The copy wakes up mid-task with the whole session in mind, so the first
 /// message has to say what this conversation is and what it must not do.
-/// What the chat shows for the request to sum it up.
-const CONCLUSION_REQUEST: &str = "この相談の結論を、質問への回答にまとめてください。";
-
-fn conclusion_prompt(question: &str) -> String {
-    format!(
-        "ここまでの相談を踏まえて、ユーザーが元の会話へ送る、次の質問への回答文を書いてください。\n\n\
-         質問: {question}\n\n\
-         決まり:\n\
-         - ユーザーの立場で、ユーザーの言葉として書く（「〜にします」「〜でお願いします」）。\n\
-         - 選んだ案・決めたこと・付けた条件を、元の会話のエージェントがそのまま動ける具体さで書く。\n\
-         - 元の会話はこの相談を知らない。決めた理由や、相談で分かった前提のうち、\
-         知らないと判断を誤るものだけを短く添える。\n\
-         - 相談で決まらなかったことは決めつけず、「未定: 〜」と書く。\n\
-         - 出力は回答文だけ。前置き・見出し・「以下が回答です」・相談の要約は書かない。"
-    )
-}
+/// The lines around a proposed answer in a reply, which the sheet shows with
+/// buttons to send it as the answer (`page.html`'s `splitProposal`).
+const PROPOSAL_OPEN: &str = "<回答案>";
+const PROPOSAL_CLOSE: &str = "</回答案>";
 
 fn first_prompt(ask: &str, text: &str) -> String {
     format!(
@@ -918,7 +848,17 @@ fn first_prompt(ask: &str, text: &str) -> String {
          それらが必要だと思ったら、元の会話でやる案として伝えるだけにする。\n\
          - herdr の set_status と update_board は呼ばない。質問シートやボードを書き換えない。\n\
          - ユーザーは回答を質問シートから元の会話へ送る。ここでの話は元の会話に伝わらないので、\
-         「了解しました、そう進めます」のように引き受けない。\n\n\
+         「了解しました、そう進めます」のように引き受けない。\n\
+         - 話が進み、ユーザーの考えがこの質問に答えられるところまで固まったら（案を選んだ、条件を\
+         言った、「それでいい」と言ったなど）、返事の最後に回答案を出し、「この内容を回答にしますか？」\
+         と聞く。ユーザーに頼まれたときも出す。まだ固まっていないうちは出さない。\
+         直してほしいと言われたら、直した回答案を同じ形でもう一度出す。回答案は、次のように\
+         {PROPOSAL_OPEN} と {PROPOSAL_CLOSE} の行で挟む（質問シートが送信ボタン付きで表示する）:\n\
+         {PROPOSAL_OPEN}\n（元の会話へ送る回答文）\n{PROPOSAL_CLOSE}\n\
+         - 回答文は、ユーザーの立場でユーザーの言葉として書く（「〜にします」「〜でお願いします」）。\
+         選んだ案・決めたこと・付けた条件を、元の会話のエージェントがそのまま動ける具体さで書き、\
+         元の会話が知らないと判断を誤る前提（相談で分かったこと・決めた理由）だけを短く添える。\
+         相談で決まらなかったことは決めつけず「未定: 〜」と書く。前置きや相談の要約は書かない。\n\n\
          ユーザーの発言:\n{text}"
     )
 }
@@ -1579,36 +1519,16 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
         // Only the first message explains the side conversation.
         let prompts = sandbox.read("prompts");
         assert_eq!(prompts.matches("質問: Q1").count(), 1, "{prompts}");
+        assert_eq!(
+            prompts.matches("この内容を回答にしますか").count(),
+            1,
+            "{prompts}"
+        );
         assert!(
             prompts.contains("ユーザーの発言:\n案Aの弱点は？"),
             "{prompts}"
         );
         assert!(prompts.trim_end().ends_with("案Bは？"), "{prompts}");
-    }
-
-    #[test]
-    fn a_chat_can_be_summed_up_as_the_answer_only_after_talking() {
-        let sandbox = Sandbox::new("conclude", REPLY);
-        let chats = sandbox.chats();
-        assert!(chats.conclude("w1:p2", "Q1", "Q1 改", &origin()).is_err());
-        assert_eq!(chats.view("w1:p2", "Q1")["messages"], json!([]));
-
-        chats
-            .send("w1:p2", "Q1", "Q1", "案Aの弱点は？", &origin())
-            .unwrap();
-        wait_until(&chats, idle);
-        chats.conclude("w1:p2", "Q1", "Q1 改", &origin()).unwrap();
-        let view = wait_until(&chats, |view| {
-            idle(view) && view["messages"].as_array().unwrap().len() == 4
-        });
-        assert_eq!(view["messages"][2]["conclusion"], true);
-        assert_eq!(view["messages"][3]["conclusion"], true);
-        assert_eq!(view["messages"][3]["role"], "assistant");
-        assert!(view["messages"][1].get("conclusion").is_none());
-        // The copy is told to write the answer to the question as it reads now.
-        let prompts = sandbox.read("prompts");
-        assert!(prompts.contains("質問: Q1 改"), "{prompts}");
-        assert!(prompts.contains("出力は回答文だけ"), "{prompts}");
     }
 
     #[test]
