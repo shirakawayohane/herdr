@@ -503,6 +503,7 @@ impl Chats {
             agent: chat.agent,
             origin: chat.origin.clone(),
             fork: chat.fork.clone(),
+            said: text.clone(),
             prompt: match chat.fork {
                 Some(_) => text.clone(),
                 None => first_prompt(question, &text),
@@ -836,6 +837,21 @@ fn kill(child: &Mutex<Option<Child>>) {
 const PROPOSAL_OPEN: &str = "<回答案>";
 const PROPOSAL_CLOSE: &str = "</回答案>";
 
+/// A reply that answers nothing.
+fn says_nothing(reply: &str) -> bool {
+    let reply = reply.trim().trim_end_matches('.').trim();
+    reply.is_empty() || reply.eq_ignore_ascii_case("no response requested")
+}
+
+fn ask_again(said: &str) -> String {
+    format!(
+        "（質問シートの相談です。直前のあなたの返事は「No response requested.」だけで、\
+         ユーザーには何も届いていません。ユーザーは返事を待っています。次の発言に、\
+         相談の決まりに沿って答えてください。）\n\n\
+         ユーザーの発言:\n{said}"
+    )
+}
+
 fn first_prompt(ask: &str, text: &str) -> String {
     format!(
         "（ここからは、質問シートの相談用に分岐した使い捨ての会話です。元の会話には何も残らず、\
@@ -878,6 +894,8 @@ struct Job {
     agent: Agent,
     origin: String,
     fork: Option<String>,
+    /// What the user wrote, for asking again (`run`).
+    said: String,
     prompt: String,
     cwd: PathBuf,
     child: Arc<Mutex<Option<Child>>>,
@@ -889,7 +907,22 @@ struct Job {
 
 impl Job {
     fn run(mut self) {
-        let reply = self.converse();
+        let mut reply = self.converse();
+        // fork: Claude now and then meets a real message with only "No
+        // response requested.", as if nobody had asked anything. Asking once
+        // more in the same copy gets the answer.
+        let unanswered = reply.as_deref().is_ok_and(says_nothing);
+        if unanswered
+            && self.fork.is_some()
+            && !self.chats.abandoned(&self.pane_id, &self.ask, self.turn_id)
+        {
+            self.note_turn(|turn| {
+                turn.partial.clear();
+                turn.activity.clear();
+            });
+            self.prompt = ask_again(&self.said);
+            reply = self.converse();
+        }
         let kept = self
             .chats
             .finish(&self.pane_id, &self.ask, self.turn_id, reply);
@@ -1529,6 +1562,51 @@ echo '{"type":"result","is_error":false,"result":"速いです。"}'
             "{prompts}"
         );
         assert!(prompts.trim_end().ends_with("案Bは？"), "{prompts}");
+    }
+
+    #[test]
+    fn a_reply_that_answers_nothing_is_asked_for_again_once() {
+        // The first run says nothing; every later one answers.
+        let sandbox = Sandbox::new(
+            "nothing",
+            &format!(
+                "if [ -e \"$D/answered\" ]; then\n{REPLY}\nelse\ntouch \"$D/answered\"\n\
+                 echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{FORK}\"}}'\n\
+                 echo '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\
+                 \"delta\":{{\"type\":\"text_delta\",\"text\":\"No response requested.\"}}}}}}'\n\
+                 echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"No response requested.\"}}'\n\
+                 fi"
+            ),
+        );
+        let chats = sandbox.chats();
+        chats
+            .send("w1:p2", "Q1", "Q1", "提案を出して", &origin())
+            .unwrap();
+        let view = wait_until(&chats, idle);
+        assert_eq!(
+            view["messages"],
+            json!([
+                {"role": "user", "text": "提案を出して"},
+                {"role": "assistant", "text": "案Aは\n\n速いです。"},
+            ])
+        );
+        let args = sandbox.read("args");
+        let calls = args.lines().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2, "{args}");
+        // Asked again in the copy, quoting what the user wrote.
+        assert!(
+            calls[1].starts_with(&format!("-p --resume {FORK} ")),
+            "{args}"
+        );
+        let prompts = sandbox.read("prompts");
+        assert!(
+            prompts.contains("No response requested.」だけ"),
+            "{prompts}"
+        );
+        assert!(prompts.trim_end().ends_with("提案を出して"), "{prompts}");
+        assert!(says_nothing(" No response requested. "));
+        assert!(says_nothing(""));
+        assert!(!says_nothing("いいえ"));
     }
 
     #[test]
