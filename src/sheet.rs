@@ -7,7 +7,7 @@
 //! drafts, and sends the answers to the pane as the agent's next prompt. The
 //! board links to it (`PaneBoard::sheet_url`). Images an ask's detail embeds
 //! from local files (screenshots, mockups) are served too, but only the files
-//! that pane's asks name.
+//! that pane's asks name, and the ones the user pasted (`images`).
 //!
 //! A question can also be talked over before it is answered, in a copy of the
 //! pane's session that leaves the session itself untouched (`chat`).
@@ -40,6 +40,7 @@ use crate::api::schema::{
 
 mod asks;
 mod chat;
+mod images;
 
 const PAGE: &str = include_str!("sheet/page.html");
 const STATE_FILE: &str = "sheet.json";
@@ -329,7 +330,13 @@ fn read_request(stream: impl Read) -> std::io::Result<HttpRequest> {
             _ => {}
         }
     }
-    if content_length > MAX_BODY_BYTES {
+    // Only a pasted image is ever large.
+    let max_body = if request.content_type.starts_with("image/") {
+        MAX_IMAGE_BYTES as usize
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > max_body {
         return Err(invalid("body too large"));
     }
     // The body may run past the header limit; lift it for exactly its length.
@@ -408,6 +415,8 @@ trait SheetApi {
     fn deliver(&mut self, pane_id: &str, text: &str) -> Result<(), String>;
     fn chats(&self) -> &chat::Chats;
     fn asks(&self) -> &asks::Asks;
+    /// Where pasted images are kept.
+    fn images_dir(&self) -> PathBuf;
 }
 
 fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -> HttpResponse {
@@ -439,13 +448,17 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
         },
         ("GET", Some("file")) => image(request, pane_id, api),
         ("POST", Some("answer")) => answer(request, endpoint, pane_id, api),
+        ("POST", Some("image")) => paste(request, endpoint, api),
         ("POST", Some(action @ ("chat" | "chat-send" | "chat-stop" | "chat-close"))) => {
             talk(request, endpoint, pane_id, action, api)
         }
         (
             _,
             None
-            | Some("data" | "answer" | "file" | "chat" | "chat-send" | "chat-stop" | "chat-close"),
+            | Some(
+                "data" | "answer" | "image" | "file" | "chat" | "chat-send" | "chat-stop"
+                | "chat-close",
+            ),
         ) => HttpResponse::error(405, "method not allowed"),
         _ => HttpResponse::error(404, "not found"),
     }
@@ -517,6 +530,9 @@ fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpRe
     let Some(content_type) = crate::board::image_content_type(&path) else {
         return HttpResponse::error(404, "not an image");
     };
+    if images::owns(&api.images_dir(), &path) {
+        return image_file(&path, content_type);
+    }
     let pane = match api.pane(pane_id) {
         Ok(Some(pane)) => pane,
         Ok(None) => return HttpResponse::error(404, "pane not found"),
@@ -539,14 +555,50 @@ fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpRe
     if !named {
         return HttpResponse::error(404, "not an image of this sheet");
     }
-    let too_large = std::fs::metadata(&path).is_ok_and(|file| file.len() > MAX_IMAGE_BYTES);
-    match std::fs::read(&path) {
+    image_file(&path, content_type)
+}
+
+fn image_file(path: &str, content_type: &'static str) -> HttpResponse {
+    let too_large = std::fs::metadata(path).is_ok_and(|file| file.len() > MAX_IMAGE_BYTES);
+    match std::fs::read(path) {
         Ok(body) if !too_large => HttpResponse {
             status: 200,
             content_type,
             body,
         },
         _ => HttpResponse::error(404, "image not found"),
+    }
+}
+
+/// Saves an image the user pasted; the page then names it in the answer or
+/// chat message it belongs to.
+fn paste(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -> HttpResponse {
+    // Like JSON, an image content type cannot be sent cross-origin without a
+    // preflight.
+    if !request.content_type.starts_with("image/") {
+        return HttpResponse::error(415, "画像ではありません。");
+    }
+    if let Err(refusal) = same_origin(request, endpoint) {
+        return refusal;
+    }
+    match images::store(&api.images_dir(), &request.body) {
+        Ok(path) => HttpResponse::json(200, &json!({ "path": path })),
+        Err(err) => HttpResponse::error(415, &err),
+    }
+}
+
+fn images_present<'a>(
+    images: impl IntoIterator<Item = &'a String>,
+    api: &dyn SheetApi,
+) -> Result<(), HttpResponse> {
+    let dir = api.images_dir();
+    if images.into_iter().all(|path| images::owns(&dir, path)) {
+        Ok(())
+    } else {
+        Err(HttpResponse::error(
+            409,
+            "貼った画像のファイルが見つかりません。画像を外して、貼り直してください。",
+        ))
     }
 }
 
@@ -579,6 +631,8 @@ struct AnswerBody {
     answers: Vec<Answer>,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    note_images: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -588,6 +642,9 @@ struct Answer {
     key: Option<String>,
     question: String,
     answer: String,
+    /// Paths of the images pasted with the answer.
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 fn answer(
@@ -604,6 +661,10 @@ fn answer(
     let Ok(body) = serde_json::from_slice::<AnswerBody>(&request.body) else {
         return HttpResponse::error(400, "回答の形式が正しくありません。");
     };
+    let attached = body.answers.iter().flat_map(|answer| &answer.images);
+    if let Err(refusal) = images_present(attached.chain(&body.note_images), api) {
+        return refusal;
+    }
     let Some(message) = answer_message(&body) else {
         return HttpResponse::error(400, "回答が空です。");
     };
@@ -629,6 +690,10 @@ fn same_origin_json(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), Ht
             "answers must be posted as application/json",
         ));
     }
+    same_origin(request, endpoint)
+}
+
+fn same_origin(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), HttpResponse> {
     let same_origin = request.origin.as_deref().is_none_or(|origin| {
         origin
             .strip_prefix("http://")
@@ -647,6 +712,8 @@ struct TalkBody {
     ask: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 /// The chat about one question (`chat`): read it, add to it, stop the reply
@@ -666,6 +733,10 @@ fn talk(
     };
     match action {
         "chat-send" => {
+            if let Err(refusal) = images_present(&body.images, api) {
+                return refusal;
+            }
+            let text = images::append(&body.text, &body.images, MAX_ANSWER_CHARS);
             let pane = match api.pane(pane_id) {
                 Ok(Some(pane)) => pane,
                 Ok(None) => return HttpResponse::error(404, "このペインはもうありません。"),
@@ -683,7 +754,7 @@ fn talk(
             };
             if let Err(err) = api
                 .chats()
-                .send(pane_id, &body.ask, question, &body.text, &origin)
+                .send(pane_id, &body.ask, question, &text, &origin)
             {
                 return HttpResponse::error(409, &err);
             }
@@ -705,18 +776,30 @@ fn answer_message(body: &AnswerBody) -> Option<String> {
             .take(MAX_ANSWER_CHARS)
             .collect::<String>()
     };
+    let with_images =
+        |text: &str, images: &[String]| images::append(&clip(text), images, MAX_ANSWER_CHARS);
     let mut parts = body
         .answers
         .iter()
-        .map(|answer| (clip(&answer.question), clip(&answer.answer)))
+        .map(|answer| {
+            (
+                clip(&answer.question),
+                with_images(&answer.answer, &answer.images),
+            )
+        })
         .filter(|(_, answer)| !answer.is_empty())
         .map(|(question, answer)| format!("■ {question}\n{answer}"))
         .collect::<Vec<_>>();
-    let note = clip(&body.note);
+    let note = with_images(&body.note, &body.note_images);
     if !note.is_empty() {
         parts.push(format!("補足:\n{note}"));
     }
-    (!parts.is_empty()).then(|| format!("質問シートへの回答です。\n\n{}", parts.join("\n\n")))
+    (!parts.is_empty()).then(|| {
+        images::with_hint(&format!(
+            "質問シートへの回答です。\n\n{}",
+            parts.join("\n\n")
+        ))
+    })
 }
 
 struct HerdrApi;
@@ -788,6 +871,10 @@ impl SheetApi for HerdrApi {
 
     fn asks(&self) -> &asks::Asks {
         asks::global()
+    }
+
+    fn images_dir(&self) -> PathBuf {
+        images::dir()
     }
 
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String> {
@@ -930,6 +1017,10 @@ mod tests {
 
         fn asks(&self) -> &asks::Asks {
             &self.asks
+        }
+
+        fn images_dir(&self) -> PathBuf {
+            std::env::temp_dir().join(format!("herdr-sheet-pasted-{}", std::process::id()))
         }
 
         fn pane(&mut self, _: &str) -> Result<Option<Value>, String> {
@@ -1190,6 +1281,56 @@ mod tests {
         );
         assert_eq!(respond(&answer, &endpoint(), &mut api).status, 200);
         assert_eq!(data(&mut api)["left"], json!([]));
+    }
+
+    #[test]
+    fn pasted_images_are_served_back_and_named_in_the_answer() {
+        let mut api = FakeApi::default();
+        let png = b"\x89PNG\r\n\x1a\npasted".to_vec();
+        let upload = |content_type: &str, body: &[u8]| HttpRequest {
+            content_type: content_type.into(),
+            body: body.to_vec(),
+            ..post(&format!("{SHEET}/image"), json!({}))
+        };
+        let stored = respond(&upload("image/png", &png), &endpoint(), &mut api);
+        assert_eq!(stored.status, 200, "{}", body(&stored));
+        let path = body(&stored)["path"].as_str().unwrap().to_string();
+        for refused in [
+            upload("text/plain", &png),
+            upload("image/svg+xml", b"<svg/>"),
+        ] {
+            assert_eq!(respond(&refused, &endpoint(), &mut api).status, 415);
+        }
+        let foreign = HttpRequest {
+            origin: Some("http://evil.example".into()),
+            ..upload("image/png", &png)
+        };
+        assert_eq!(respond(&foreign, &endpoint(), &mut api).status, 403);
+
+        // Shown on the page although no ask names it.
+        let file = HttpRequest {
+            query: format!("path={path}"),
+            ..get(&format!("{SHEET}/file"))
+        };
+        assert_eq!(respond(&file, &endpoint(), &mut api).body, png);
+
+        let send = |images: Value| {
+            post(
+                &format!("{SHEET}/answer"),
+                json!({"answers": [{"question": "Q1", "answer": "", "images": images}]}),
+            )
+        };
+        let sent = respond(&send(json!([path])), &endpoint(), &mut api);
+        assert_eq!(sent.status, 200, "{}", body(&sent));
+        let message = &api.delivered[0].1;
+        assert!(
+            message.contains(&format!("■ Q1\n![画像]({path})\n\n（")),
+            "{message}"
+        );
+        let elsewhere = respond(&send(json!(["/etc/passwd"])), &endpoint(), &mut api);
+        assert_eq!(elsewhere.status, 409);
+        assert_eq!(api.delivered.len(), 1);
+        let _ = std::fs::remove_dir_all(api.images_dir());
     }
 
     #[test]

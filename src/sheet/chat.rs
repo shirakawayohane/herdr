@@ -466,6 +466,7 @@ impl Chats {
         if text.is_empty() {
             return Err("メッセージが空です。".into());
         }
+        let prompt = super::images::with_hint(&text);
         let mut state = self.state();
         let turn_id = state.next_turn;
         state.next_turn += 1;
@@ -503,10 +504,10 @@ impl Chats {
             agent: chat.agent,
             origin: chat.origin.clone(),
             fork: chat.fork.clone(),
-            said: text.clone(),
+            said: prompt.clone(),
             prompt: match chat.fork {
-                Some(_) => text.clone(),
-                None => first_prompt(question, &text),
+                Some(_) => prompt,
+                None => first_prompt(question, &prompt),
             },
             cwd: self.session_cwd(chat.agent, &chat.origin, &origin.pane_cwd),
             child: Arc::new(Mutex::new(None)),
@@ -874,7 +875,9 @@ fn first_prompt(ask: &str, text: &str) -> String {
          - 回答文は、ユーザーの立場でユーザーの言葉として書く（「〜にします」「〜でお願いします」）。\
          選んだ案・決めたこと・付けた条件を、元の会話のエージェントがそのまま動ける具体さで書き、\
          元の会話が知らないと判断を誤る前提（相談で分かったこと・決めた理由）だけを短く添える。\
-         相談で決まらなかったことは決めつけず「未定: 〜」と書く。前置きや相談の要約は書かない。\n\n\
+         相談で決まらなかったことは決めつけず「未定: 〜」と書く。前置きや相談の要約は書かない。\n\
+         - ユーザーが相談に貼った画像は、元の会話に届いていない。回答に要る画像は、\
+         「![画像](パス)」の行を回答文にそのまま入れる。\n\n\
          ユーザーの発言:\n{text}"
     )
 }

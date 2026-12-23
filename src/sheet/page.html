@@ -73,6 +73,17 @@ textarea {
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
 }
 textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.thumbs:empty { display: none; }
+.thumb { position: relative; }
+.thumb img { display: block; height: 84px; max-width: 200px; object-fit: cover; border: 1px solid var(--line); border-radius: 8px; background: var(--code); }
+.thumb button {
+  position: absolute; top: -7px; right: -7px; width: 22px; height: 22px; padding: 0; font: 14px/1 inherit; cursor: pointer;
+  color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 50%;
+}
+.sentbox .thumbs { margin: 4px 0 8px; }
+.msg-user .thumbs { margin-top: 4px; }
+.chat-in + .thumbs { margin-top: 10px; }
 .sentbox { display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: var(--ok-bg); }
 .sentbox .label { color: var(--ok); font-weight: 700; font-size: 13px; }
 .sentbox pre { margin: 4px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
@@ -153,7 +164,8 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
   <section id="noteCard" class="card" hidden>
     <div class="head"><h2>全体への補足（任意）</h2></div>
     <div class="answer" style="border-top:0;padding-top:0;margin-top:10px">
-      <textarea id="note" placeholder="個別の質問に収まらない指示や前提があれば書く"></textarea>
+      <textarea id="note" placeholder="個別の質問に収まらない指示や前提があれば書く（画像も貼れます）"></textarea>
+      <div class="thumbs" id="noteThumbs"></div>
     </div>
   </section>
   <section class="extra" id="extra"></section>
@@ -171,9 +183,10 @@ textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline
   <div class="chat-log" id="chatLog"></div>
   <div class="chat-foot">
     <div class="chat-in">
-      <textarea id="chatText" rows="1" placeholder="聞きたいことを書く（Enter で送信）"></textarea>
+      <textarea id="chatText" rows="1" placeholder="聞きたいことを書く（Enter で送信、画像も貼れます）"></textarea>
       <button class="btn primary" id="chatSend" type="button">送信</button>
     </div>
+    <div class="thumbs" id="chatThumbs"></div>
     <div class="chat-note">
       <span>元の会話には残りません。回答を送ると、この相談は消えます。</span>
       <button class="link" id="chatDrop" type="button">相談を消す</button>
@@ -299,9 +312,13 @@ function composeAnswer(option, text) {
   return [option, String(text || '').trim()].filter(Boolean).join('\n');
 }
 function composeMessage(answers, note) {
-  const parts = answers.map((a) => '■ ' + a.question + '\n' + a.answer);
+  const parts = answers.map((a) => '■ ' + a.question + '\n' + withImages(a.answer, a.images));
   if (note) parts.push('補足:\n' + note);
   return '質問シートへの回答です。\n\n' + parts.join('\n\n');
+}
+// As the server writes them (`images.rs`): one line per image.
+function withImages(text, images) {
+  return [text].concat((images || []).map((path) => '![画像](' + path + ')')).filter(Boolean).join('\n');
 }
 /*md:end*/
 
@@ -314,7 +331,7 @@ let drafts = {};
 try { drafts = JSON.parse(localStorage.getItem(storeKey) || '{}') || {}; } catch (_) { drafts = {}; }
 const save = () => { try { localStorage.setItem(storeKey, JSON.stringify(drafts)); } catch (_) { /* private mode */ } };
 const draft = (key) => (drafts[key] = drafts[key] || { option: '', text: '' });
-const written = (state) => Boolean(state && !state.sent && (state.option || String(state.text || '').trim()));
+const written = (state) => Boolean(state && !state.sent && (state.option || String(state.text || '').trim() || (state.images || []).length));
 
 // Each question has a key that follows it when the agent rewords it (the
 // text it first had). Cards are made once per key and updated in place, so
@@ -326,6 +343,65 @@ let busy = false;
 function grow(area) {
   area.style.height = 'auto';
   area.style.height = Math.max(64, area.scrollHeight + 2) + 'px';
+}
+
+// Images pasted into a text box. The file is saved by herdr right away, so
+// a draft only has to remember its path.
+let uploading = 0;
+let noteImages = [];
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const fileUrl = (path) => imageBase + '/file?path=' + encodeURIComponent(path);
+
+function thumbsHtml(images, removable) {
+  return (images || []).map((path, at) => '<div class="thumb"><a href="' + esc(fileUrl(path)) + '"' + A + '><img src="' + esc(fileUrl(path)) + '" alt="貼った画像"></a>' +
+    (removable ? '<button type="button" data-at="' + at + '" aria-label="この画像を外す" title="外す">×</button>' : '') + '</div>').join('');
+}
+
+// `shots` is where one text box keeps its images: get, set, and the box
+// that shows them.
+function paintThumbs(shots) {
+  shots.box.innerHTML = thumbsHtml(shots.get(), true);
+}
+
+function pastedImages(data) {
+  if (!data) return [];
+  // Cells copied from a spreadsheet come as text and as a picture of it.
+  if (data.getData('text/plain') && data.getData('text/html')) return [];
+  return [...data.files].filter((file) => file.type.startsWith('image/'));
+}
+
+function pasteInto(area, shots) {
+  shots.box.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-at]');
+    if (!button) return;
+    shots.set(shots.get().filter((_, at) => at !== Number(button.dataset.at)));
+    paintThumbs(shots);
+    area.focus();
+  });
+  area.addEventListener('paste', async (event) => {
+    const files = pastedImages(event.clipboardData);
+    if (!files.length) return;
+    event.preventDefault();
+    uploading += 1;
+    refresh();
+    setMsg('画像を貼り付けています…');
+    try {
+      for (const file of files) {
+        if (file.size > MAX_IMAGE_BYTES) throw new Error('画像が大きすぎます（20MB まで）。');
+        const response = await fetch(base + '/image', { method: 'POST', headers: { 'Content-Type': file.type }, body: file });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || '画像を貼れませんでした (' + response.status + ')');
+        if (!shots.get().includes(result.path)) shots.set(shots.get().concat(result.path));
+        paintThumbs(shots);
+      }
+      setMsg('');
+    } catch (err) {
+      setMsg(err.message, 'err');
+    } finally {
+      uploading -= 1;
+      refresh();
+    }
+  });
 }
 
 // What the question looked like when the user last worked on its answer.
@@ -350,12 +426,19 @@ function card(ask) {
     ' <button class="link drop" type="button">書きかけを捨てる</button></div>' +
     '<div class="flag changed"><span></span> <button class="link seen" type="button">確認した</button></div>' +
     '<div class="detail"></div>' +
-    '<div class="answer"><div class="options"></div><textarea></textarea></div>' +
-    '<div class="sentbox"><div class="label"></div><pre></pre><button class="link resend" type="button">書き直す</button></div>';
+    '<div class="answer"><div class="options"></div><textarea></textarea><div class="thumbs"></div></div>' +
+    '<div class="sentbox"><div class="label"></div><pre></pre><div class="thumbs"></div><button class="link resend" type="button">書き直す</button></div>';
   el.querySelector('.talk').addEventListener('click', () => (chatAsk === key ? hideChat() : openChat(key)));
   const area = el.querySelector('textarea');
   area.value = draft(key).text || '';
   area.addEventListener('input', () => { draft(key).text = area.value; markSeen(key); save(); grow(area); refresh(); });
+  const shots = {
+    get: () => draft(key).images || [],
+    set: (images) => { draft(key).images = images; markSeen(key); save(); refresh(); },
+    box: el.querySelector('.answer .thumbs'),
+  };
+  pasteInto(area, shots);
+  paintThumbs(shots);
   el.querySelector('.seen').addEventListener('click', () => { markSeen(key); save(); });
   el.querySelector('.drop').addEventListener('click', () => {
     if (!confirm('この質問の書きかけを捨てますか？')) return;
@@ -394,7 +477,7 @@ function fill(entry, ask) {
     : '詳しい説明は書かれていません。足りなければ、下に「説明がほしい」と書いて送ってください。';
   const options = ask.options && ask.options.length ? ask.options : (isDo ? ['やりました'] : []);
   const area = el.querySelector('textarea');
-  area.placeholder = isDo ? '結果やメモ（任意）' : (options.length ? '補足や条件があれば書く' : '回答を書く');
+  area.placeholder = (isDo ? '結果やメモ（任意）' : (options.length ? '補足や条件があれば書く' : '回答を書く')) + '（画像も貼れます）';
   const box = el.querySelector('.options');
   box.hidden = !options.length;
   if (state.option && !options.includes(state.option)) {
@@ -444,6 +527,7 @@ function paintSent(el, key) {
   if (state.sent) {
     el.querySelector('.sentbox .label').textContent = '送信済み ' + state.sent.at + '（エージェントが受け取ると、この質問は消えます）';
     el.querySelector('.sentbox pre').textContent = state.sent.answer;
+    el.querySelector('.sentbox .thumbs').innerHTML = thumbsHtml(state.sent.images);
   }
 }
 
@@ -497,15 +581,15 @@ function pending() {
   return asks
     .map((ask) => ({ key: ask.key, question: ask.text, state: draft(ask.key) }))
     .filter((a) => !a.state.sent)
-    .map((a) => ({ key: a.key, question: a.question, answer: composeAnswer(a.state.option, a.state.text) }))
-    .filter((a) => a.answer);
+    .map((a) => ({ key: a.key, question: a.question, answer: composeAnswer(a.state.option, a.state.text), images: a.state.images || [] }))
+    .filter((a) => a.answer || a.images.length);
 }
 
 function refresh() {
   const count = pending().length;
-  const note = $('note').value.trim();
-  $('send').disabled = busy || (!count && !note);
-  $('copy').disabled = !count && !note;
+  const note = $('note').value.trim() || noteImages.length;
+  $('send').disabled = busy || uploading > 0 || (!count && !note);
+  $('copy').disabled = uploading > 0 || (!count && !note);
   $('send').textContent = count ? count + ' 件の回答を送信' : '回答を送信';
 }
 
@@ -563,13 +647,16 @@ async function load() {
 }
 
 async function send() {
-  const note = $('note').value.trim();
-  if (await deliver(pending(), note) && note) { $('note').value = ''; saveNote(); }
+  if (await deliver(pending(), $('note').value.trim(), noteImages)) {
+    $('note').value = '';
+    noteShots.set([]);
+    paintThumbs(noteShots);
+  }
 }
 
 // Sends answers (and the note) to the agent; whether they were accepted.
-async function deliver(answers, note) {
-  if (busy || (!answers.length && !note)) return false;
+async function deliver(answers, note, images = []) {
+  if (busy || uploading || (!answers.length && !note && !images.length)) return false;
   busy = true;
   refresh();
   setMsg('送信中…');
@@ -577,13 +664,13 @@ async function deliver(answers, note) {
     const response = await fetch(base + '/answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answers, note }),
+      body: JSON.stringify({ answers, note, note_images: images }),
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.error || '送信できませんでした (' + response.status + ')');
     const at = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     for (const answer of answers) {
-      draft(answer.key).sent = { at, answer: answer.answer };
+      draft(answer.key).sent = { at, answer: answer.answer, images: answer.images };
       const entry = cards.get(answer.key);
       if (entry) paintSent(entry.el, answer.key);
     }
@@ -603,7 +690,7 @@ async function deliver(answers, note) {
 
 $('send').addEventListener('click', send);
 $('copy').addEventListener('click', async () => {
-  const text = composeMessage(pending(), $('note').value.trim());
+  const text = composeMessage(pending(), withImages($('note').value.trim(), noteImages));
   try {
     await navigator.clipboard.writeText(text);
     setMsg('回答をコピーしました。ペインに貼り付けてください。', 'ok');
@@ -612,8 +699,19 @@ $('copy').addEventListener('click', async () => {
   }
 });
 // The note is kept like the answers, so a reload does not lose it.
-const saveNote = () => { try { localStorage.setItem(noteKey, $('note').value); } catch (_) { /* private mode */ } };
-try { $('note').value = localStorage.getItem(noteKey) || ''; } catch (_) { /* private mode */ }
+const saveNote = () => {
+  try {
+    localStorage.setItem(noteKey, $('note').value);
+    localStorage.setItem(noteKey + ':images', JSON.stringify(noteImages));
+  } catch (_) { /* private mode */ }
+};
+try {
+  $('note').value = localStorage.getItem(noteKey) || '';
+  noteImages = JSON.parse(localStorage.getItem(noteKey + ':images') || '[]') || [];
+} catch (_) { /* private mode */ }
+const noteShots = { get: () => noteImages, set: (images) => { noteImages = images; saveNote(); refresh(); }, box: $('noteThumbs') };
+pasteInto($('note'), noteShots);
+paintThumbs(noteShots);
 $('note').addEventListener('input', () => { saveNote(); refresh(); grow($('note')); });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && chatAsk !== null) { hideChat(); return; }
@@ -630,6 +728,9 @@ let chatProblem = '';
 let chatBusy = false;
 let chatTimer = 0;
 let chatView = {};
+let chatImages = [];
+const chatShots = { get: () => chatImages, set: (images) => { chatImages = images; }, box: $('chatThumbs') };
+pasteInto($('chatText'), chatShots);
 
 function paintTalk() {
   const open = new Set(chatInfo.asks || []);
@@ -668,7 +769,9 @@ function paintChat(view, problem) {
   const latest = messages.map((message) => message.role !== 'user' && Boolean(splitProposal(message.text).proposal)).lastIndexOf(true);
   messages.forEach((message, at) => {
     if (message.role === 'user') {
-      html += '<div class="msg-user">' + esc(message.text) + '</div>';
+      const images = [];
+      const text = message.text.replace(/^!\[画像\]\((.+)\)$/gm, (_, path) => { images.push(path); return ''; }).trim();
+      html += '<div class="msg-user">' + esc(text) + (images.length ? '<div class="thumbs">' + thumbsHtml(images) + '</div>' : '') + '</div>';
       return;
     }
     const part = splitProposal(message.text);
@@ -755,10 +858,18 @@ async function chatSubmit() {
   if (chatBusy) { chatAct('chat-stop'); return; }
   const area = $('chatText');
   const text = area.value.trim();
-  if (!text) return;
+  const images = chatImages;
+  if (uploading || (!text && !images.length)) return;
   area.value = '';
+  chatImages = [];
+  paintThumbs(chatShots);
   growChat();
-  if (!(await chatAct('chat-send', { text })) && !area.value) { area.value = text; growChat(); }
+  if (!(await chatAct('chat-send', { text, images })) && !area.value && !chatImages.length) {
+    area.value = text;
+    chatImages = images;
+    paintThumbs(chatShots);
+    growChat();
+  }
 }
 
 function growChat() {
@@ -800,7 +911,7 @@ async function useConclusion(at, sendNow) {
   grow(area);
   refresh();
   if (sendNow) {
-    await deliver([{ key, question: entry.ask.text, answer }], '');
+    await deliver([{ key, question: entry.ask.text, answer, images: draft(key).images || [] }], '');
     return;
   }
   hideChat();
