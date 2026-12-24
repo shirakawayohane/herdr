@@ -7,7 +7,8 @@
 //! drafts, and sends the answers to the pane as the agent's next prompt. The
 //! board links to it (`PaneBoard::sheet_url`). Images an ask's detail embeds
 //! from local files (screenshots, mockups) are served too, but only the files
-//! that pane's asks name, and the ones the user pasted (`images`).
+//! that pane's asks name, and the ones the user pasted (`images`). Paths
+//! written on the sheet open with a click (`paths`).
 //!
 //! A question can also be talked over before it is answered, in a copy of the
 //! pane's session that leaves the session itself untouched (`chat`).
@@ -41,12 +42,16 @@ use crate::api::schema::{
 mod asks;
 mod chat;
 mod images;
+mod paths;
 
 const PAGE: &str = include_str!("sheet/page.html");
 const STATE_FILE: &str = "sheet.json";
 const MAX_HEADER_BYTES: u64 = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_ANSWER_CHARS: usize = 8000;
+/// Texts one request may ask about, and how long each may be.
+const MAX_PATH_TEXTS: usize = 100;
+const MAX_PATH_CHARS: usize = 1000;
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the previous server may keep the port during a live handoff.
@@ -417,6 +422,8 @@ trait SheetApi {
     fn asks(&self) -> &asks::Asks;
     /// Where pasted images are kept.
     fn images_dir(&self) -> PathBuf;
+    /// Opens a file on the user's screen.
+    fn open(&mut self, path: &Path) -> Result<paths::Opened, String>;
 }
 
 fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -> HttpResponse {
@@ -449,6 +456,8 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
         ("GET", Some("file")) => image(request, pane_id, api),
         ("POST", Some("answer")) => answer(request, endpoint, pane_id, api),
         ("POST", Some("image")) => paste(request, endpoint, api),
+        ("POST", Some("paths")) => find_paths(request, endpoint, pane_id, api),
+        ("POST", Some("open")) => open_path(request, endpoint, pane_id, api),
         ("POST", Some(action @ ("chat" | "chat-send" | "chat-stop" | "chat-close"))) => {
             talk(request, endpoint, pane_id, action, api)
         }
@@ -456,8 +465,8 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
             _,
             None
             | Some(
-                "data" | "answer" | "image" | "file" | "chat" | "chat-send" | "chat-stop"
-                | "chat-close",
+                "data" | "answer" | "image" | "file" | "paths" | "open" | "chat" | "chat-send"
+                | "chat-stop" | "chat-close",
             ),
         ) => HttpResponse::error(405, "method not allowed"),
         _ => HttpResponse::error(404, "not found"),
@@ -599,6 +608,84 @@ fn images_present<'a>(
             409,
             "貼った画像のファイルが見つかりません。画像を外して、貼り直してください。",
         ))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PathsBody {
+    texts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenBody {
+    path: String,
+}
+
+/// Where the pane's relative paths may start from.
+fn folders(pane_id: &str, api: &mut dyn SheetApi) -> Vec<PathBuf> {
+    let pane = api.pane(pane_id).ok().flatten().unwrap_or(Value::Null);
+    let mut folders = ["foreground_cwd", "cwd"]
+        .iter()
+        .filter_map(|field| pane.get(field).and_then(Value::as_str))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    folders.dedup();
+    folders
+}
+
+/// For each text, the existing file its start names, or null.
+fn find_paths(
+    request: &HttpRequest,
+    endpoint: &Endpoint,
+    pane_id: &str,
+    api: &mut dyn SheetApi,
+) -> HttpResponse {
+    if let Err(refusal) = same_origin_json(request, endpoint) {
+        return refusal;
+    }
+    let body = match serde_json::from_slice::<PathsBody>(&request.body) {
+        Ok(body) if body.texts.len() <= MAX_PATH_TEXTS => body,
+        _ => return HttpResponse::error(400, "形式が正しくありません。"),
+    };
+    let folders = folders(pane_id, api);
+    let found = body
+        .texts
+        .iter()
+        .map(|text| {
+            if text.chars().count() > MAX_PATH_CHARS {
+                return Value::Null;
+            }
+            paths::find(text, &folders).map_or(
+                Value::Null,
+                |(len, path)| json!({ "text": &text[..len], "path": path.to_string_lossy() }),
+            )
+        })
+        .collect::<Vec<_>>();
+    HttpResponse::json(200, &json!({ "found": found }))
+}
+
+fn open_path(
+    request: &HttpRequest,
+    endpoint: &Endpoint,
+    pane_id: &str,
+    api: &mut dyn SheetApi,
+) -> HttpResponse {
+    if let Err(refusal) = same_origin_json(request, endpoint) {
+        return refusal;
+    }
+    let Ok(body) = serde_json::from_slice::<OpenBody>(&request.body) else {
+        return HttpResponse::error(400, "形式が正しくありません。");
+    };
+    let folders = folders(pane_id, api);
+    let Some(path) = paths::exact(&body.path, &folders) else {
+        return HttpResponse::error(404, &format!("ファイルが見つかりません: {}", body.path));
+    };
+    match api.open(&path) {
+        Ok(opened) => HttpResponse::json(
+            200,
+            &json!({ "name": paths::name(&path), "shown": opened == paths::Opened::Shown }),
+        ),
+        Err(err) => HttpResponse::error(409, &err),
     }
 }
 
@@ -877,6 +964,10 @@ impl SheetApi for HerdrApi {
         images::dir()
     }
 
+    fn open(&mut self, path: &Path) -> Result<paths::Opened, String> {
+        paths::open(path)
+    }
+
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String> {
         let response = Self::request(Method::PaneGet(PaneTarget {
             pane_id: pane_id.to_string(),
@@ -984,6 +1075,7 @@ mod tests {
         refuse: Option<String>,
         chats: chat::Chats,
         asks: asks::Asks,
+        opened: Vec<PathBuf>,
     }
 
     impl Default for FakeApi {
@@ -1006,6 +1098,7 @@ mod tests {
                     },
                 ),
                 asks: asks::Asks::open(None),
+                opened: Vec::new(),
             }
         }
     }
@@ -1021,6 +1114,11 @@ mod tests {
 
         fn images_dir(&self) -> PathBuf {
             std::env::temp_dir().join(format!("herdr-sheet-pasted-{}", std::process::id()))
+        }
+
+        fn open(&mut self, path: &Path) -> Result<paths::Opened, String> {
+            self.opened.push(path.to_path_buf());
+            Ok(paths::Opened::WithApp)
         }
 
         fn pane(&mut self, _: &str) -> Result<Option<Value>, String> {
@@ -1331,6 +1429,52 @@ mod tests {
         assert_eq!(elsewhere.status, 409);
         assert_eq!(api.delivered.len(), 1);
         let _ = std::fs::remove_dir_all(api.images_dir());
+    }
+
+    #[test]
+    fn paths_on_the_sheet_are_found_and_open_only_for_the_sheet_itself() {
+        let dir = std::env::temp_dir().join(format!("herdr-sheet-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("a.mp4");
+        std::fs::write(&movie, b"x").unwrap();
+        let mut api = FakeApi {
+            pane: Some(json!({ "cwd": dir })),
+            ..FakeApi::default()
+        };
+        let full = movie.display().to_string();
+        let texts = json!({"texts": [format!("{full}を確認"), "a.mp4 です", "none.mp4"]});
+        let found = respond(
+            &post(&format!("{SHEET}/paths"), texts),
+            &endpoint(),
+            &mut api,
+        );
+        assert_eq!(
+            body(&found)["found"],
+            json!([
+                {"text": full, "path": full},
+                {"text": "a.mp4", "path": full},
+                null,
+            ])
+        );
+
+        let open = |path: &str| post(&format!("{SHEET}/open"), json!({ "path": path }));
+        let opened = respond(&open("a.mp4"), &endpoint(), &mut api);
+        assert_eq!(body(&opened), json!({"name": "a.mp4", "shown": false}));
+        assert_eq!(respond(&open("b.mp4"), &endpoint(), &mut api).status, 404);
+        let foreign = HttpRequest {
+            origin: Some("http://evil.example".into()),
+            ..open(&full)
+        };
+        assert_eq!(respond(&foreign, &endpoint(), &mut api).status, 403);
+        let plain = HttpRequest {
+            content_type: "text/plain".into(),
+            ..open(&full)
+        };
+        assert_eq!(respond(&plain, &endpoint(), &mut api).status, 415);
+        let read = get(&format!("{SHEET}/open"));
+        assert_eq!(respond(&read, &endpoint(), &mut api).status, 405);
+        assert_eq!(api.opened, [movie]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

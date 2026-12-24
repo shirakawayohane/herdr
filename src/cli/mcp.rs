@@ -96,7 +96,9 @@ which one you recommend and why; and what you will do if they have no preference
 the exact steps, commands or URLs, the thing itself when they are to check something (the full \
 text of a draft, the lines that changed), and how they tell you it is done. Explain any name or label \
 you made up during the work, and never write \"as discussed above\". Short paragraphs, lists, \
-tables and code blocks render. Images render too, written as ![caption](path) with the path of \
+tables and code blocks render. The path of an existing file or folder on this machine (a video, a \
+document, a build) becomes a link that opens it with one click, so write it in full, as it is or as \
+[label](path), and never tell the user to run open. Images render too, written as ![caption](path) with the path of \
 a PNG, JPEG, GIF or WebP file on this machine (or an https URL). A question about how something \
 looks (a layout, colours, spacing, wording on a screen, a before and after, which of several \
 designs) is never a simple question and cannot be answered from words: show it. Take a \
