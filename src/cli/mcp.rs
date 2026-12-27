@@ -590,8 +590,15 @@ fn board_hints(phase: &str, board: &PaneBoard) -> Vec<String> {
 }
 
 const AGENT_COMMANDS: &[&str] = &["claude", "codex"];
+/// What Claude's daemon runs a background session in, and the process that
+/// becomes the session. Prefixes, because Linux cuts names at 15 bytes.
+const CLAUDE_JOB_HOST: &str = "claude bg-pty";
+const CLAUDE_JOB: &str = "claude bg-";
 
-/// True when more than one agent process sits above this server.
+/// True when more than one agent process sits above this server. A Claude
+/// background session (`/fork`, `claude --bg`) is an agent of its own: the
+/// daemon above it, and the session that happened to start the daemon, do not
+/// count.
 #[cfg(unix)]
 fn nested_agent() -> bool {
     let Ok(output) = std::process::Command::new("ps")
@@ -627,8 +634,11 @@ fn count_agent_ancestors(ps_table: &str, pid: u32) -> usize {
         let Some((ppid, command)) = processes.get(&current) else {
             break;
         };
+        if command.starts_with(CLAUDE_JOB_HOST) {
+            break;
+        }
         let name = command.rsplit('/').next().unwrap_or(command);
-        if AGENT_COMMANDS.contains(&name) {
+        if AGENT_COMMANDS.contains(&name) || command.starts_with(CLAUDE_JOB) {
             count += 1;
         }
         if *ppid <= 1 || *ppid == current {
@@ -1390,6 +1400,29 @@ mod tests {
         assert_eq!(count_agent_ancestors(table, 60), 1);
         assert_eq!(count_agent_ancestors(table, 50), 2);
         assert_eq!(count_agent_ancestors(table, 999), 0);
+    }
+
+    #[test]
+    fn a_background_session_is_not_nested_in_the_session_that_started_the_daemon() {
+        let table = "\
+    1     0 /sbin/launchd
+   20     1 /Users/me/.local/bin/claude
+   30    20 /Users/me/.local/bin/claude
+   40    30 claude bg-pty-host
+   50    40 claude bg-spare
+   60    50 /Users/me/.local/bin/herdr
+   70    50 /bin/zsh
+   80    70 /Users/me/.local/bin/claude
+   90    80 /Users/me/.local/bin/herdr
+  140    30 claude bg-pty-h
+  150   140 /Users/me/.local/bin/claude
+  160   150 /Users/me/.local/bin/herdr
+";
+        // 30 is the daemon, started by the session 20.
+        assert_eq!(count_agent_ancestors(table, 60), 1);
+        assert_eq!(count_agent_ancestors(table, 160), 1);
+        // `claude -p` run by the background session is still nested.
+        assert_eq!(count_agent_ancestors(table, 90), 2);
     }
 
     #[test]
