@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="質問シート">
+<title>質問の一覧</title>
+<style>
+:root {
+  --bg: #f6f5f1; --card: #ffffff; --ink: #1f2328; --muted: #6b7280; --line: #e3e1da;
+  --accent: #2f6feb; --accent-ink: #ffffff; --soft: #eef3fe; --code: #f1efe9;
+  --decide: #b4232c; --decide-bg: #fdecec; --do: #9a5b00; --do-bg: #fdf1dc; --ok: #1a7f4b; --ok-bg: #e7f6ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181c; --card: #1f2227; --ink: #e6e8eb; --muted: #9aa1ab; --line: #30343b;
+    --accent: #6ea0ff; --accent-ink: #0d1117; --soft: #1e2a44; --code: #2a2e35;
+    --decide: #ff8f8f; --decide-bg: #3a2022; --do: #f0b866; --do-bg: #3a2e18; --ok: #6fd39b; --ok-bg: #173325;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.75 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Segoe UI", sans-serif;
+}
+.wrap { max-width: 780px; margin: 0 auto; padding: calc(20px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+h1 { font-size: 20px; margin: 0 0 2px; }
+#state { color: var(--muted); font-size: 13px; }
+#state.err { color: var(--decide); }
+.pane { display: block; margin: 12px 0; padding: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; color: inherit; text-decoration: none; }
+.pane:hover, .pane:focus-visible { border-color: var(--accent); }
+.name { font-weight: 700; overflow-wrap: anywhere; }
+.where { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+ul { list-style: none; margin: 8px 0 0; padding: 0; }
+li { display: flex; gap: 8px; align-items: baseline; margin: 6px 0; line-height: 1.5; }
+li span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.chip { flex: none; font-size: 12px; font-weight: 700; padding: 1px 9px; border-radius: 999px; color: var(--decide); background: var(--decide-bg); }
+.chip.do { color: var(--do); background: var(--do-bg); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>質問の一覧</h1>
+  <div id="state">読み込み中…</div>
+  <main id="panes"></main>
+</div>
+<script>
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const base = location.pathname.replace(/\/+$/, '');
+const state = document.getElementById('state');
+let shown = '';
+async function load() {
+  try {
+    const response = await fetch(base + '/list', { cache: 'no-store' });
+    if (!response.ok) throw new Error(String(response.status));
+    const { panes } = await response.json();
+    const count = panes.reduce((sum, pane) => sum + pane.asks.length, 0);
+    state.className = '';
+    state.textContent = count ? panes.length + ' セッション・' + count + ' 件' : 'いま答えてほしいことはありません。新しい質問が来るとここに出ます。';
+    const html = panes.map((pane) => '<a class="pane" href="' + esc(base + '/' + pane.pane_id) + '"><div class="name">' + esc(pane.name) + '</div>' +
+      '<div class="where">' + [pane.agent, pane.cwd].filter(Boolean).map(esc).join(' · ') + '</div><ul>' +
+      pane.asks.map((ask) => '<li><span class="chip' + (ask.kind === 'do' ? ' do">お願い' : '">判断') + '</span><span>' + esc(ask.text) + '</span></li>').join('') + '</ul></a>').join('');
+    if (html !== shown) { shown = html; document.getElementById('panes').innerHTML = html; }
+  } catch (_) {
+    state.className = 'err';
+    state.textContent = 'herdr に接続できません。ページを再読み込みするか、Mac がスリープしていないか確認してください。';
+  }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+load();
+setInterval(() => { if (!document.hidden) load(); }, 5000);
+</script>
+</body>
+</html>

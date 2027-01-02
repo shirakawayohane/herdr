@@ -13,13 +13,17 @@
 //! A question can also be talked over before it is answered, in a copy of the
 //! pane's session that leaves the session itself untouched (`chat`).
 //!
+//! `/<secret>` lists every pane that is waiting for an answer. Behind a
+//! tunnel the sheets also open on a phone (`phone`), where files named on
+//! them are shown in the browser (`view`).
+//!
 //! The page is served by the Herdr server but is only an API client: it reads
 //! the board with `pane.get` and delivers answers with `agent.prompt`.
 //!
 //! Anything that can reach the port could otherwise type into an agent, so
 //! the listener binds loopback only, every path starts with a secret kept in
 //! a file only the user can read, the `Host` header must name the loopback
-//! address (DNS rebinding), and answers must be same-origin JSON posts. The
+//! address (DNS rebinding) or the tunnel's name, and answers must be same-origin JSON posts. The
 //! port and secret are kept across restarts and live handoff so open pages
 //! and links on boards keep working.
 
@@ -36,15 +40,19 @@ use tracing::{debug, info, warn};
 
 use crate::api::client::ApiClient;
 use crate::api::schema::{
-    AgentPromptParams, Method, PaneProcessInfoParams, PaneSendInputParams, PaneTarget, Request,
+    AgentPromptParams, Method, PaneListParams, PaneProcessInfoParams, PaneSendInputParams,
+    PaneTarget, Request,
 };
 
 mod asks;
 mod chat;
 mod images;
 mod paths;
+mod phone;
+mod view;
 
 const PAGE: &str = include_str!("sheet/page.html");
+const LIST_PAGE: &str = include_str!("sheet/list.html");
 const STATE_FILE: &str = "sheet.json";
 const MAX_HEADER_BYTES: u64 = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -65,6 +73,9 @@ static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
 struct Endpoint {
     port: u16,
     secret: String,
+    /// The tunnel's name (`phone`), looked up for each request.
+    #[serde(skip)]
+    phone_host: Option<String>,
 }
 
 impl Endpoint {
@@ -74,7 +85,26 @@ impl Endpoint {
     }
 
     fn serves_host(&self, host: &str) -> bool {
-        host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
+        host == format!("127.0.0.1:{}", self.port)
+            || host == format!("localhost:{}", self.port)
+            || self.is_phone(host)
+    }
+
+    fn is_phone(&self, host: &str) -> bool {
+        self.phone_host.as_deref() == Some(host)
+    }
+
+    fn serves_origin(&self, origin: &str) -> bool {
+        match origin.split_once("://") {
+            Some(("https", host)) => self.is_phone(host),
+            Some(("http", host)) => self.serves_host(host) && !self.is_phone(host),
+            _ => false,
+        }
+    }
+
+    fn phone_url_for(&self, pane_id: &str) -> Option<String> {
+        let host = self.phone_host.as_deref()?;
+        Some(format!("https://{host}/{}/{pane_id}", self.secret))
     }
 }
 
@@ -112,6 +142,7 @@ pub(crate) fn start() {
     let mut endpoint = saved.clone().unwrap_or_else(|| Endpoint {
         port: 0,
         secret: new_secret(),
+        phone_host: None,
     });
     let mut listener = None;
     if endpoint.port == 0 {
@@ -269,7 +300,10 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let response = match (read_request(&stream), endpoint()) {
-        (Ok(request), Some(endpoint)) => respond(&request, &endpoint, &mut HerdrApi),
+        (Ok(request), Some(mut endpoint)) => {
+            endpoint.phone_host = phone::host();
+            respond(&request, &endpoint, &mut HerdrApi)
+        }
         (Err(err), _) if err.kind() == std::io::ErrorKind::InvalidData => {
             HttpResponse::error(400, "bad request")
         }
@@ -286,6 +320,7 @@ struct HttpRequest {
     query: String,
     host: String,
     origin: Option<String>,
+    range: Option<String>,
     content_type: String,
     body: Vec<u8>,
 }
@@ -327,6 +362,7 @@ fn read_request(stream: impl Read) -> std::io::Result<HttpRequest> {
         match name.to_ascii_lowercase().as_str() {
             "host" => request.host = value.to_string(),
             "origin" => request.origin = Some(value.to_string()),
+            "range" => request.range = Some(value.to_string()),
             "content-type" => request.content_type = value.to_ascii_lowercase(),
             "content-length" => {
                 content_length = value.parse().map_err(|_| invalid("content-length"))?;
@@ -361,14 +397,40 @@ struct HttpResponse {
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
+    /// Sent instead of `body`, without reading it into memory.
+    file: Option<FileBody>,
+    /// Further header lines, each ending in a line break.
+    headers: String,
+}
+
+/// The next `count` bytes of an open file.
+struct FileBody {
+    file: std::fs::File,
+    count: u64,
 }
 
 impl HttpResponse {
+    fn new(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            body,
+            file: None,
+            headers: String::new(),
+        }
+    }
+
+    fn html(page: &str) -> Self {
+        Self::new("text/html; charset=utf-8", page.as_bytes().to_vec())
+    }
+
     fn json(status: u16, value: &Value) -> Self {
         Self {
             status,
-            content_type: "application/json; charset=utf-8",
-            body: value.to_string().into_bytes(),
+            ..Self::new(
+                "application/json; charset=utf-8",
+                value.to_string().into_bytes(),
+            )
         }
     }
 
@@ -379,12 +441,14 @@ impl HttpResponse {
     fn write_to(&self, stream: &mut impl Write) -> std::io::Result<()> {
         let reason = match self.status {
             200 => "OK",
+            206 => "Partial Content",
             400 => "Bad Request",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             409 => "Conflict",
             415 => "Unsupported Media Type",
+            416 => "Range Not Satisfiable",
             503 => "Service Unavailable",
             _ => "Error",
         };
@@ -399,15 +463,23 @@ impl HttpResponse {
              Referrer-Policy: no-referrer\r\n\
              X-Content-Type-Options: nosniff\r\n\
              Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; \
-             style-src 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; \
+             style-src 'unsafe-inline'; img-src 'self' https: data:; media-src 'self'; connect-src 'self'; \
              frame-ancestors 'none'; \
              base-uri 'none'; form-action 'none'\r\n\
-             Connection: close\r\n\r\n",
+             {}Connection: close\r\n\r\n",
             self.status,
             self.content_type,
-            self.body.len()
+            self.file
+                .as_ref()
+                .map_or(self.body.len() as u64, |part| part.count),
+            self.headers
         )?;
-        stream.write_all(&self.body)?;
+        match &self.file {
+            Some(part) => {
+                std::io::copy(&mut (&part.file).take(part.count), stream)?;
+            }
+            None => stream.write_all(&self.body)?,
+        }
         stream.flush()
     }
 }
@@ -416,6 +488,8 @@ impl HttpResponse {
 trait SheetApi {
     /// The pane as `pane.get` reports it, or `None` when it is gone.
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String>;
+    /// Every pane, as `pane.list` reports them.
+    fn panes(&mut self) -> Result<Vec<Value>, String>;
     /// Sends `text` to the pane's agent as its next prompt.
     fn deliver(&mut self, pane_id: &str, text: &str) -> Result<(), String>;
     fn chats(&self) -> &chat::Chats;
@@ -430,6 +504,23 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
     if !endpoint.serves_host(&request.host) {
         return HttpResponse::error(403, "forbidden");
     }
+    // The list of every pane's questions, and its data.
+    if let Some(rest) = request
+        .path
+        .trim_matches('/')
+        .strip_prefix(endpoint.secret.as_str())
+    {
+        match (request.method.as_str(), rest) {
+            ("GET", "") => return HttpResponse::html(LIST_PAGE),
+            ("GET", "/list") => {
+                return match api.panes() {
+                    Ok(panes) => HttpResponse::json(200, &list_data(&panes)),
+                    Err(err) => HttpResponse::error(503, &err),
+                }
+            }
+            _ => {}
+        }
+    }
     let mut segments = request.path.trim_matches('/').split('/');
     let (Some(secret), Some(pane_id), action, None) = (
         segments.next(),
@@ -443,20 +534,32 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
         return HttpResponse::error(404, "not found");
     }
     match (request.method.as_str(), action) {
-        ("GET", None) => HttpResponse {
-            status: 200,
-            content_type: "text/html; charset=utf-8",
-            body: PAGE.as_bytes().to_vec(),
-        },
+        ("GET", None) => HttpResponse::html(PAGE),
         ("GET", Some("data")) => match api.pane(pane_id) {
-            Ok(Some(pane)) => HttpResponse::json(200, &sheet_data(pane_id, &pane, api)),
+            Ok(Some(pane)) => {
+                let mut data = sheet_data(pane_id, &pane, api);
+                data["phone"] = json!(endpoint.phone_host.is_some());
+                HttpResponse::json(200, &data)
+            }
             Ok(None) => HttpResponse::error(404, "pane not found"),
             Err(err) => HttpResponse::error(503, &err),
         },
         ("GET", Some("file")) => image(request, pane_id, api),
+        ("GET", Some("view")) => view_file(request, pane_id, api),
+        ("GET", Some("phone")) => match endpoint
+            .phone_url_for(pane_id)
+            .and_then(|url| phone::code(&url))
+        {
+            Some(code) => HttpResponse::json(200, &code),
+            None => HttpResponse::error(404, "スマホ用のアドレスが設定されていません。"),
+        },
         ("POST", Some("answer")) => answer(request, endpoint, pane_id, api),
         ("POST", Some("image")) => paste(request, endpoint, api),
         ("POST", Some("paths")) => find_paths(request, endpoint, pane_id, api),
+        // It would open on a screen the user is not at; the phone views it.
+        ("POST", Some("open")) if endpoint.is_phone(&request.host) => {
+            HttpResponse::error(403, "スマホからは Mac のファイルを開けません。")
+        }
         ("POST", Some("open")) => open_path(request, endpoint, pane_id, api),
         ("POST", Some(action @ ("chat" | "chat-send" | "chat-stop" | "chat-close"))) => {
             talk(request, endpoint, pane_id, action, api)
@@ -465,8 +568,8 @@ fn respond(request: &HttpRequest, endpoint: &Endpoint, api: &mut dyn SheetApi) -
             _,
             None
             | Some(
-                "data" | "answer" | "image" | "file" | "paths" | "open" | "chat" | "chat-send"
-                | "chat-stop" | "chat-close",
+                "data" | "answer" | "image" | "file" | "view" | "phone" | "paths" | "open" | "chat"
+                | "chat-send" | "chat-stop" | "chat-close",
             ),
         ) => HttpResponse::error(405, "method not allowed"),
         _ => HttpResponse::error(404, "not found"),
@@ -499,6 +602,38 @@ fn with_keys(asks: &[(String, Value)]) -> Vec<Value> {
         .collect()
 }
 
+/// The panes with questions, as the list page shows them.
+fn list_data(panes: &[Value]) -> Value {
+    let waiting = panes
+        .iter()
+        .filter_map(|pane| {
+            let asks = pane.pointer("/board/asks")?.as_array()?;
+            let text = |name: &str| {
+                pane.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+            };
+            let name = ["label", "title", "terminal_title_stripped", "pane_id"]
+                .iter()
+                .find_map(|field| text(field))?;
+            let asks = asks
+                .iter()
+                .map(|ask| json!({ "text": ask.get("text"), "kind": ask.get("kind") }))
+                .collect::<Vec<_>>();
+            (!asks.is_empty()).then(|| {
+                json!({
+                    "pane_id": pane.get("pane_id"),
+                    "name": name,
+                    "agent": text("display_agent").or_else(|| text("agent")),
+                    "cwd": text("cwd"),
+                    "asks": asks,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "panes": waiting })
+}
+
 /// The part of a pane the page shows.
 fn sheet_data(pane_id: &str, pane: &Value, api: &dyn SheetApi) -> Value {
     let field = |name: &str| pane.get(name).cloned().unwrap_or(Value::Null);
@@ -525,15 +660,29 @@ fn sheet_data(pane_id: &str, pane: &Value, api: &dyn SheetApi) -> Value {
     })
 }
 
-/// A local image one of the pane's asks embeds. Nothing else on disk is
-/// served, whatever path is asked for.
-fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpResponse {
-    let Some(path) = request
+fn path_asked_for(request: &HttpRequest) -> Option<String> {
+    request
         .query
         .split('&')
         .find_map(|pair| pair.strip_prefix("path="))
         .map(percent_decode)
-    else {
+}
+
+/// The contents of a file the sheet links to, for a phone (`view`).
+fn view_file(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpResponse {
+    let Some(target) = path_asked_for(request) else {
+        return view::refusal(400, "ファイルが指定されていません。");
+    };
+    match paths::exact(&target, &folders(pane_id, api)) {
+        Some(path) => view::view(&path, request.range.as_deref()),
+        None => view::refusal(404, &format!("ファイルが見つかりません: {target}")),
+    }
+}
+
+/// A local image one of the pane's asks embeds. Nothing else on disk is
+/// served, whatever path is asked for.
+fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpResponse {
+    let Some(path) = path_asked_for(request) else {
         return HttpResponse::error(400, "path is required");
     };
     let Some(content_type) = crate::board::image_content_type(&path) else {
@@ -570,11 +719,7 @@ fn image(request: &HttpRequest, pane_id: &str, api: &mut dyn SheetApi) -> HttpRe
 fn image_file(path: &str, content_type: &'static str) -> HttpResponse {
     let too_large = std::fs::metadata(path).is_ok_and(|file| file.len() > MAX_IMAGE_BYTES);
     match std::fs::read(path) {
-        Ok(body) if !too_large => HttpResponse {
-            status: 200,
-            content_type,
-            body,
-        },
+        Ok(body) if !too_large => HttpResponse::new(content_type, body),
         _ => HttpResponse::error(404, "image not found"),
     }
 }
@@ -781,11 +926,10 @@ fn same_origin_json(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), Ht
 }
 
 fn same_origin(request: &HttpRequest, endpoint: &Endpoint) -> Result<(), HttpResponse> {
-    let same_origin = request.origin.as_deref().is_none_or(|origin| {
-        origin
-            .strip_prefix("http://")
-            .is_some_and(|host| endpoint.serves_host(host))
-    });
+    let same_origin = request
+        .origin
+        .as_deref()
+        .is_none_or(|origin| endpoint.serves_origin(origin));
     if same_origin {
         Ok(())
     } else {
@@ -968,6 +1112,15 @@ impl SheetApi for HerdrApi {
         paths::open(path)
     }
 
+    fn panes(&mut self) -> Result<Vec<Value>, String> {
+        let response = Self::request(Method::PaneList(PaneListParams::default()))?;
+        response
+            .pointer("/result/panes")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "ペインの一覧を取得できませんでした。".into())
+    }
+
     fn pane(&mut self, pane_id: &str) -> Result<Option<Value>, String> {
         let response = Self::request(Method::PaneGet(PaneTarget {
             pane_id: pane_id.to_string(),
@@ -1121,6 +1274,10 @@ mod tests {
             Ok(paths::Opened::WithApp)
         }
 
+        fn panes(&mut self) -> Result<Vec<Value>, String> {
+            Ok(self.pane.clone().into_iter().collect())
+        }
+
         fn pane(&mut self, _: &str) -> Result<Option<Value>, String> {
             Ok(self.pane.clone())
         }
@@ -1138,6 +1295,7 @@ mod tests {
         Endpoint {
             port: 4100,
             secret: "0123456789abcdef0123456789abcdef".into(),
+            phone_host: None,
         }
     }
 
@@ -1478,6 +1636,81 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_reaches_the_sheets_only_by_the_tunnels_name() {
+        let dir = std::env::temp_dir().join(format!("herdr-sheet-tunnel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("メモ.md");
+        std::fs::write(&file, "本文").unwrap();
+        let mut api = FakeApi {
+            pane: Some(json!({
+                "pane_id": "w1:p2",
+                "label": "作業",
+                "board": { "asks": [{ "text": "どちらにしますか", "kind": "decide", "detail": "長い説明" }] },
+            })),
+            ..FakeApi::default()
+        };
+        let secret = endpoint().secret;
+        let with_phone = Endpoint {
+            phone_host: Some("sheet.example.com".into()),
+            ..endpoint()
+        };
+        let from_phone = |mut request: HttpRequest| {
+            request.host = "sheet.example.com".into();
+            request.origin = Some("https://sheet.example.com".into());
+            request
+        };
+        let page = || from_phone(get(&format!("/{secret}/w1:p2")));
+        assert_eq!(respond(&page(), &endpoint(), &mut api).status, 403);
+        assert_eq!(respond(&page(), &with_phone, &mut api).status, 200);
+        let guess = from_phone(get("/wrong/w1:p2"));
+        assert_eq!(respond(&guess, &with_phone, &mut api).status, 404);
+
+        let list = from_phone(get(&format!("/{secret}/list")));
+        let list = body(&respond(&list, &with_phone, &mut api));
+        assert_eq!(list["panes"][0]["name"], "作業");
+        assert_eq!(list["panes"][0]["asks"][0]["text"], "どちらにしますか");
+        assert!(list["panes"][0]["asks"][0].get("detail").is_none());
+        let list_page = get(&format!("/{secret}/"));
+        assert_eq!(respond(&list_page, &endpoint(), &mut api).status, 200);
+
+        let answer = || {
+            post(
+                &format!("/{secret}/w1:p2/answer"),
+                json!({ "answers": [{ "question": "どちらにしますか", "answer": "A" }] }),
+            )
+        };
+        assert_eq!(
+            respond(&from_phone(answer()), &with_phone, &mut api).status,
+            200
+        );
+        for origin in ["http://sheet.example.com", "https://127.0.0.1:4100"] {
+            let mut foreign = from_phone(answer());
+            foreign.origin = Some(origin.into());
+            assert_eq!(respond(&foreign, &with_phone, &mut api).status, 403);
+        }
+
+        let path = file.to_string_lossy();
+        let mut view = from_phone(get(&format!("/{secret}/w1:p2/view")));
+        view.query = format!("path={path}");
+        assert_eq!(respond(&view, &with_phone, &mut api).status, 200);
+        let open = post(&format!("/{secret}/w1:p2/open"), json!({ "path": path }));
+        assert_eq!(
+            respond(&from_phone(open), &with_phone, &mut api).status,
+            403
+        );
+        assert!(api.opened.is_empty());
+
+        let code = get(&format!("/{secret}/w1:p2/phone"));
+        assert_eq!(respond(&code, &endpoint(), &mut api).status, 404);
+        let code = body(&respond(&code, &with_phone, &mut api));
+        assert_eq!(
+            code["url"],
+            format!("https://sheet.example.com/{secret}/w1:p2")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn answers_from_other_origins_or_without_content_are_refused() {
         let mut api = FakeApi::default();
         let path = format!("{SHEET}/answer");
@@ -1551,6 +1784,7 @@ mod tests {
         let saved = Endpoint {
             port: 4100,
             secret: new_secret(),
+            phone_host: None,
         };
         assert_eq!(saved.secret.len(), 32);
         assert_ne!(saved.secret, new_secret());
